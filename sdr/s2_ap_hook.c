@@ -160,6 +160,10 @@ static uint8_t  g_rx_buf[2048];
  * task or masking the detector both break cold DMA arms. Hidden instead by the gap filler (FM flag
  * 8192): [5] gaps filled, [6] output bytes of the last fill, [7] measured ring rate (B / 2^20 DWT). */
 static uint32_t g_diag[8 + 16 * 16] __attribute__((section(".bss.odji_diag")));
+/* N3 FM cost diagnostics (DWT cycles, free-running sums; readmem at the symbol's address):
+ * [0] dcf_update, [1] discriminator on the dcf path, [2] samples on the dcf path, [3] segments,
+ * [4] DC-step cuts, [5] whole burst_pack_fm_i8_dc (old path), [6] samples on the old path. */
+static volatile uint32_t g_fm_cost[8] __attribute__((used));
 static uint8_t  g_stream_buf[65536]; /* 64 KiB TX packing buffer in former LK SRAM */
 #define FM_FIELD_MAX_BYTES 327680u   /* 320 KiB = 21.33 ms @ 15.36 MSPS = full 288-line PAL / 240-line NTSC field */
 static uint8_t  g_fm_field[FM_FIELD_MAX_BYTES];
@@ -1421,12 +1425,22 @@ static __attribute__((noinline)) uint32_t fm_seed_dc_env(
     return (ma > 0xffffu) ? 0xffffu : ma;
 }
 
+#ifndef TARGET_G3_1400
+/* N3 DC-fit tuning, set live with w32 (0 = default): [0] probe spacing A, [1] spacing B (both odd),
+ * [2] 1 = copy each segment to SRAM before fitting and demodulating (fewer uncached SHARERAM reads). */
+static volatile uint32_t g_dcf_cfg[4] __attribute__((used));
+#define DCF_PA ((g_dcf_cfg[0] | 1u) > 1u ? (g_dcf_cfg[0] | 1u) : 27u)
+#define DCF_PB ((g_dcf_cfg[1] | 1u) > 1u ? (g_dcf_cfg[1] | 1u) : 37u)
+#endif
 #include "s2_dcf.h"   /* G3: CP offload DC segments; N3: burst_pack_fm_i8_dcf below */
 
 #ifndef TARGET_G3_1400
 /* N3 0900 segment length for the circle-fit DC: <= DCF_TAKE and a multiple of the discriminator's
  * 12-sample group. */
 #define N3_DCF_SEG 504u
+#ifndef DWT_CYCCNT_REG
+#define DWT_CYCCNT_REG (*(volatile uint32_t *)0xE0001004u)
+#endif
 
 /**
  * N3 (no CP offload): 1-antenna 10.24 MSPS FM packer with the circle-fit DC tracker of s2_dcf.h instead
@@ -1448,20 +1462,40 @@ static __attribute__((noinline)) void burst_pack_fm_i8_dcf(
     const uint32_t *src, uint32_t *dst32, uint32_t take, uint32_t io_state[5], dcf_t *st,
     int32_t *io_dc_i_q10, int32_t *io_dc_q_q10, uint32_t *io_mean_abs)
 {
+    static uint32_t seg_buf[N3_DCF_SEG * 2u] __attribute__((aligned(32)));
+    const int copy = g_dcf_cfg[2] != 0u;
     uint32_t off = 0u;
     while (off < take) {
         uint32_t len = take - off;
         if (len > N3_DCF_SEG) len = N3_DCF_SEG;
         uint32_t cut = 0u;
         const uint32_t *s = src + off * 2u;
+        const uint32_t c0 = DWT_CYCCNT_REG;
+        if (copy) {
+            /* 32-byte bursts (4 samples) from uncached SHARERAM into SRAM; len is a multiple of 12 */
+            const uint32_t *p = s;
+            uint32_t *q = seg_buf;
+            for (uint32_t n = len >> 2; n; n--) {
+                __asm__ volatile("ldmia %0!, {r4, r5, r6, r7, r8, r9, r10, r11}\n\t"
+                                 "stmia %1!, {r4, r5, r6, r7, r8, r9, r10, r11}\n\t"
+                                 : "+r"(p), "+r"(q) : : "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11",
+                                   "memory");
+            }
+            s = seg_buf;
+        }
         const uint32_t dc = dcf_update(s, 2u, len, st, io_dc_i_q10, io_dc_q_q10, io_mean_abs, &cut);
+        const uint32_t c1 = DWT_CYCCNT_REG;
         if (cut) {
             cut = (cut / 12u) * 12u;
-            if (cut >= 12u && cut < len) len = cut;
+            if (cut >= 12u && cut < len) { len = cut; g_fm_cost[4]++; }
         }
         uint32_t agc_q10 = fm_calc_agc_q10(*io_mean_abs ? *io_mean_abs : 256u);
         uint32_t ctrl    = ((io_state[0] & 0xffu) << 24) | agc_q10;
         io_state[0] = m7_fm_32_asm(s, dst32 + off / 6u, len / 6u, ctrl, dc, g_atan2_6x6);
+        g_fm_cost[0] += c1 - c0;
+        g_fm_cost[1] += DWT_CYCCNT_REG - c1;
+        g_fm_cost[2] += len;
+        g_fm_cost[3]++;
         off += len;
     }
 }
@@ -1877,7 +1911,9 @@ stop:
  * hdr.status packs (mean_abs << 16) | (tx_diag << 6) | (prev overruns & 0x3f); tx_diag =
  * dup2 << 9 | prev tx_full_waits << 6 | start lag behind DMA in 0.25 ms units (6 bits).
  */
+#ifndef DWT_CYCCNT_REG
 #define DWT_CYCCNT_REG (*(volatile uint32_t *)0xE0001004u)
+#endif
 #define FM_FILL_WORD   0x807f807fu   /* +127 / -128 alternating: never produced by the FM packers in runs */
 #ifdef TARGET_G3_1400
 /* dc_fit pipeline: the AP fits chunk N+1 while the CP demodulates chunk N (the CP alone uses ~87 % of
@@ -2471,9 +2507,12 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             }
 #endif
             else {
+                const uint32_t c0 = DWT_CYCCNT_REG;
                 burst_pack_fm_i8_dc(chunk_src, out_ptr32, n_units,
                                     fm_state, &fm_dc_q10[0], &fm_dc_q10[1],
                                     &live_mean_abs, decim2_bw);
+                g_fm_cost[5] += DWT_CYCCNT_REG - c0;
+                g_fm_cost[6] += take;
             }
         }
         rd_off += take << samp_shift;

@@ -26,6 +26,10 @@
 #define DCF_STEPD  30    /* same, for an ungated fit to count as a step */
 #define DCF_HOT    6u    /* fits after a step that are taken over directly (settling) */
 #define DCF_TAKE   512u  /* segment length: one fit per half line */
+#ifndef DCF_PA            /* probe spacing, alternately PA and PB samples (both odd) */
+#define DCF_PA 27u
+#define DCF_PB 37u
+#endif
 /* Tracker state, on the stream function's stack (zero-wait DTCM) */
 typedef struct {
     int64_t  l[5];               /* chord sums: dx*dx, dx*dy, dy*dy, dx*dp, dy*dp */
@@ -139,7 +143,7 @@ static __attribute__((noinline)) uint32_t dcf_fit_raw(const uint32_t *src, uint3
     l[0] = 0; l[1] = 0; l[2] = 0; l[3] = 0; l[4] = 0;
     int32_t px = 0, py = 0;
     uint32_t pp = 0u, n = 0u;
-    for (uint32_t k = 0u; k < n_samps; k += (k & 1u) ? 37u : 27u) {
+    for (uint32_t k = 0u; k < n_samps; k += (k & 1u) ? DCF_PB : DCF_PA) {
         uint32_t w = src[k * ws];
         int32_t x = (int16_t)(w & 0xffffu), y = (int16_t)(w >> 16);
         uint32_t p = ((uint32_t)(x * x) + (uint32_t)(y * y)) >> 4;
@@ -169,7 +173,7 @@ static __attribute__((noinline)) uint32_t dcf_update(
     /* radius gate: 6 % (12 % while the offset settles), open without a known radius */
     const uint32_t gate = (raw == 0u && r2 != 0u) ? (r2 >> (hot ? 2 : 3)) + 64u : 0xffffffffu;
     int64_t l0 = st->l[0], l1 = st->l[1], l2 = st->l[2], l3 = st->l[3], l4 = st->l[4];
-    for (; k < n_samps; k += (k & 1u) ? 37u : 27u) {
+    for (; k < n_samps; k += (k & 1u) ? DCF_PB : DCF_PA) {
         uint32_t w = src[k * ws];
         int32_t x = (int16_t)(w & 0xffffu);
         int32_t y = (int16_t)(w >> 16);
