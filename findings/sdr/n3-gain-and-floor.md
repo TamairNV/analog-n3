@@ -50,3 +50,20 @@ could add up to about 20 dB, roughly 10x the range, before antenna noise becomes
 - Caveat: the whoop was armed (25 -> 400 mW, +12 dB) for part of the CH0 SNR test, which explains the second
   stock run (23 -> 84 counts). Either way 0x58 shows no SNR gain, and ~29 dB SNR at 1 m with 400 mW makes the
   front-end loss closer to 40 dB. The range walk was at 25 mW (not armed).
+
+## rf_nvram gain table and the coarse step (2026-12-12, evening)
+
+`fw/rf_nvram.bin` (plain, "SDRH" container) holds the RX gain table, highest gain first, repeated per
+band/path from 0x3a4: `16 15 .. 06 | 28 27 26 | 48 47 .. 43 | 6b .. 66 | 8b .. 80`. So r25/r2d are
+coarse (bits 7:5, 0 = most gain) + fine (bits 4:0). CH0 read 0x48/0x47 (coarse 2) this afternoon while CH1
+runs 0x16/0x17 (coarse 0). The afternoon sweep only moved the fine part (0x50/0x58/0x7f keep coarse >= 2),
+which is why signal and floor rose together.
+
+Floor test with fine fixed at 0x08 and coarse 0..4: floor unchanged (2.4-2.5) for every value, as a
+front-end attenuator would behave, but in this radio session CH0 reads all zero (after the daemon's
+revert + setup) and CH1 reads r25/r2d = 0x05, so the writes may not have reached a live chip. The CH0 read
+from the afternoon matches CH1 almost register for register; the readback path is not fully trusted.
+
+Decisive test (needs the whoop): `tools/coarse_test.py` sets r25/r2d = 0x16 on CH1, CH0 and both and
+reports whoop signal RMS per antenna with readbacks. Signal up ~25 dB with the floor unchanged = the
+missing front-end gain.
