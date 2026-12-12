@@ -621,12 +621,15 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
  * Eliminates G3 0x0c dual-antenna DMA getting stuck in 16 B/sample (dup=1) half-updated
  * beats when stock L1C was sitting on bw=4 slot 0 or 2.4 GHz slot 1. Call AFTER CMD_TUNE_5G
  * (so cur_nf is valid 5 GHz and set_bw_code() executes real L1C slot transitions on G3). */
+static void rx_bw_apply(int fd);
+static int g_bw_applied;   /* defined with the 20 MHz state below */
+
 static void set_bw4_clean(int fd)
 {
     struct odji_rsp rsp;
     u32 rb = 0;
     s2_cmd(fd, CMD_SET_BW, 5u, 0, 0, 0, &rsp, &rb, 4u, 3000);
-    s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
+    rx_bw_apply(fd);   /* bw=4, or 5 with set-rxbw 20 */
 }
 
 /* ---- Read E3T CPU/SoC temperature in Celsius ---- */
@@ -1838,6 +1841,7 @@ static u32 run_live_scan(int fd, int scan_all, u32 *out_best_b, u32 *out_best_c,
     u32 rb = 0;
     /* Set 10 MHz BW (bw=4, 15.36 MSPS) for optimal 8 MHz analog channel selectivity */
     s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
+    g_bw_applied = 4;   /* the next tune runs at 10 MHz: stream through the 10 MHz path */
 
     mset(g_scan_rms, 0, sizeof(g_scan_rms));
     mset(g_scan_db,  0, sizeof(g_scan_db));
@@ -2332,6 +2336,61 @@ static volatile u32 g_gapfill = 1u;
  * receiver's stepping DC offset per <= 512 samples instead of the CP's slow mean tracker. */
 #define FM_FLAG_DC_FIT 16384u
 static volatile u32 g_dcfit = 1u;
+/* 20 MHz analog RX (N3 port of djAI's bw=5 + lag-2 FM path): the hook reads a 30.72 MSPS ring and emits
+ * 15.36 MSPS FM-S8. Off by default until tested on the N3. set-rxbw 10|20 resets the radio and sets it up
+ * again, because the N3 L1C takes a new bandwidth only at a tune. */
+#define FM_FLAG_WIDE20  32768u
+#define FM_FLAG_RING_LK 65536u   /* RXDFE ring in AP LK-SRAM 0x61100000 (512 KiB, 1 antenna) */
+static volatile int g_rx_bw20 = 0;      /* wish: 1 = 20 MHz */
+static volatile int g_ring_lk = 0;      /* wish: 1 = LK-SRAM ring (set-ringlk) */
+static int g_bw_applied = 4;            /* bandwidth code of the last setup (4 = 10 MHz, 5 = 20 MHz) */
+static u32 g_bw20_base = 0u;            /* asel base of the RXDFE pair that ticks at bw=5: 0 = 2/3, 2 = 0/1 */
+
+/** Bandwidth code for the next setup: 5 (20 MHz) when wished, else 4. */
+static u32 rx_bw_code(void) { return (g_rx_bw20 && g_video_mode != 1) ? 5u : 4u; }
+
+/** 1 when the radio runs at 20 MHz and the colour path streams through the lag-2 discriminator. */
+static int wide20_active(void) { return g_bw_applied == 5 && g_video_mode != 1; }
+
+static int g_bw20_pair_ok = 0;          /* the live RXDFE pair at bw=5 is known */
+static u64 g_bw20_pair_try_us = 0ULL;
+
+/** Program the bandwidth of the next tune (rx_bw_code) and remember it. */
+static void rx_bw_apply(int fd)
+{
+    struct odji_rsp rsp;
+    u32 rb = 0u, bw = rx_bw_code();
+    s2_cmd(fd, CMD_SET_BW, bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
+    g_bw_applied = (int)bw;
+    g_bw20_pair_ok = 0;
+}
+
+/**
+ * At bw=5 the L1C clocks only one RXDFE pair, 0/1 or 2/3, and on the G3 it changes between bring-ups
+ * (djAI 9b09d25). Reads the four RXDFE tick counters (+0xb8) twice, 5 ms apart.
+ * @return 0 and g_bw20_base set when one pair ticks, -1 otherwise (not tuned yet, or a read failed)
+ */
+static int bw20_detect_pair(int fd)
+{
+    struct odji_rsp rsp;
+    u32 a[4], b[4];
+    for (u32 c = 0u; c < 4u; c++)
+        if (s2_cmd(fd, CMD_R32, 0x520410b8u + (c << 12), 1u, 0, 0, &rsp, &a[c], 4u, 1000) != 0) return -1;
+    sleep_ms(5);
+    for (u32 c = 0u; c < 4u; c++)
+        if (s2_cmd(fd, CMD_R32, 0x520410b8u + (c << 12), 1u, 0, 0, &rsp, &b[c], 4u, 1000) != 0) return -1;
+    const int live01 = (a[0] != b[0]) && (a[1] != b[1]);
+    const int live23 = (a[2] != b[2]) && (a[3] != b[3]);
+    char lb[160], *lp = lb;
+    lp = buf_str(lp, "[bw20] RXDFE ticks/5ms:");
+    for (u32 c = 0u; c < 4u; c++) { *lp++ = ' '; lp = buf_u64(lp, (u64)(u32)(b[c] - a[c])); }
+    lp = buf_str(lp, live23 ? " -> pair 2/3\n" : (live01 ? " -> pair 0/1\n" : " -> none\n"));
+    sys_write(1, lb, (size_t)(lp - lb));
+    if (!live01 && !live23) return -1;
+    g_bw20_base = live23 ? 0u : 2u;
+    g_bw20_pair_ok = 1;
+    return 0;
+}
 /* 24 KiB USB TX requests in the hook (ported from djAI): 12x fewer USB transfers. */
 #define FM_FLAG_BIGREQ 4096u
 static volatile u32 g_bigreq = 1u;
@@ -2911,7 +2970,7 @@ static int cpu_has_fp16(void)
 static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
 {
     u32 cp_on   = __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
-    u32 want_fs = (vmode == 1u) ? 7680000u : (cp_on ? 15360000u : 10240000u);
+    u32 want_fs = (vmode == 1u) ? 7680000u : ((cp_on || wide20_active()) ? 15360000u : 10240000u);
     int deint   = __atomic_load_n(&g_deinterlace, __ATOMIC_RELAXED);
     cvbs_cfg_t c;
     c.fs         = want_fs;
@@ -3630,7 +3689,8 @@ int c_main(int argc, char **argv)
                                 u32 rb = 0, tres[2] = {0};
                                 /* Already analog (menu apply re-sends this line): SET_BW stops the
                                  * warm DMA on the M7, a sample gap the worker is never told about. */
-                                if (fresh) s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
+                                if (fresh) rx_bw_apply(fd);
+                                (void)rb;
                                 /* On fresh Switch-Aircraft / Analog entry without explicit freq,
                                  * check if current channel has carrier; if empty, auto-lock R1-R8 (~0.35s)! */
                                 if (!was_analog && !had_freq && !g_nf_override) {
@@ -3954,6 +4014,28 @@ int c_main(int argc, char **argv)
                             g_inline_gain = (parse_dec(line + 15) != 0) ? 1u : 0u;   /* A/B the gain-step stutter fix */
                         } else if (starts_with(line, "set-gapfill ")) {
                             g_gapfill = (parse_dec(line + 12) != 0) ? 1u : 0u;   /* next stream request */
+                        } else if (starts_with(line, "set-rxbw ")) {
+                            /* 10 | 20 MHz: the N3 L1C takes a bandwidth only at a tune, so reset the radio
+                             * and let the recovery set it up again (as set-nf does with the seize fix) */
+                            const int w = (parse_dec(line + 9) == 20) ? 1 : 0;
+                            if (w != g_rx_bw20) {
+                                g_rx_bw20 = w;
+                                out_str(w ? "[bw20] 20 MHz: radio reset + setup\n" : "[bw20] 10 MHz: radio reset + setup\n");
+                                if (cur_mode == 1 && fd >= 0) {
+                                    g_cv_inited = 0;
+                                    if (g_seize_on) {
+                                        seize_reload(&fd);
+                                    } else {
+                                        if (__atomic_load_n(&g_bb_active, __ATOMIC_RELAXED)) bb_pause_worker();
+                                        close_sparrow2_bulk10(fd);
+                                        fd = -1;
+                                        run_rf_switch("revert");
+                                        g_rf_hooked = 0;
+                                    }
+                                }
+                            }
+                        } else if (starts_with(line, "set-ringlk ")) {
+                            g_ring_lk = (parse_dec(line + 11) != 0) ? 1 : 0;   /* next stream request */
                         } else if (starts_with(line, "set-dcfit ")) {
                             g_dcfit = (parse_dec(line + 10) != 0) ? 1u : 0u;   /* next stream request */
                         } else if (starts_with(line, "set-ntsc-vflip ")) {
@@ -4105,10 +4187,16 @@ int c_main(int argc, char **argv)
             }
             int cur_vmode = g_video_mode;
             u32 cp_on = __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
-            u32 probe_bytes = cp_on ? (g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B)
-                                    : (g_locked_ntsc ? FM_FIELD_NTSC_10M_B : FM_FIELD_PAL_10M_B);
-            u32 epoch_bytes = cp_on ? (g_locked_ntsc ? FM_EPOCH_NTSC_B : FM_EPOCH_PAL_B)
-                                    : (g_locked_ntsc ? FM_EPOCH_NTSC_10M_B : FM_EPOCH_PAL_10M_B);
+            const int w20 = wide20_active();
+            if (w20 && !g_bw20_pair_ok && now_us() - g_bw20_pair_try_us >= 500000ULL) {
+                g_bw20_pair_try_us = now_us();
+                (void)bw20_detect_pair(fd);
+            }
+            const u32 fs15 = cp_on || w20;   /* 15.36 MSPS output: CP offload or the 20 MHz lag-2 path */
+            u32 probe_bytes = fs15 ? (g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B)
+                                   : (g_locked_ntsc ? FM_FIELD_NTSC_10M_B : FM_FIELD_PAL_10M_B);
+            u32 epoch_bytes = fs15 ? (g_locked_ntsc ? FM_EPOCH_NTSC_B : FM_EPOCH_PAL_B)
+                                   : (g_locked_ntsc ? FM_EPOCH_NTSC_10M_B : FM_EPOCH_PAL_10M_B);
             u32 fm_flags = is_probe ? 0u : (4u | 8u); /* v9.0 async TX ring + warm DMA! */
             if (cur_vmode == 1) {
                 probe_bytes = (g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B) >> 1;
@@ -4118,7 +4206,14 @@ int c_main(int argc, char **argv)
             } else {
                 /* CP offload: full 15.36 MSPS + [1,1]/2 IF + 360-MRC; AP fallback: 10.24M 3:2 */
                 fm_flags |= cp_on ? 64u : 32u;
+                if (w20) {
+                    /* 1 antenna in the pair that ticks at bw=5 (the hook ignores the flag for 2 antennas) */
+                    if (asel >= 4u) asel = 0u;
+                    asel = g_bw20_base + (asel & 1u);
+                    fm_flags |= FM_FLAG_WIDE20;
+                }
             }
+            if (g_ring_lk && asel < 4u) fm_flags |= FM_FLAG_RING_LK;
             if (!is_probe && g_gapfill) fm_flags |= FM_FLAG_GAP_FILL;
             if (!is_probe && g_dcfit)   fm_flags |= FM_FLAG_DC_FIT;
             if (g_bigreq)               fm_flags |= FM_FLAG_BIGREQ;
@@ -4414,8 +4509,8 @@ int c_main(int argc, char **argv)
                     if (ok_rec) recov_fast_tries = 0u;
                 }
                 if (ok_rec && fd >= 0) {
-                    u32 rb = 0, tres[2] = {0};
-                    s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
+                    u32 tres[2] = {0};
+                    rx_bw_apply(fd);
                     u32 nf = last_tuned_nf ? last_tuned_nf
                                            : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
                     if (nf) {
