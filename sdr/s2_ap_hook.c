@@ -1427,10 +1427,11 @@ static __attribute__((noinline)) uint32_t fm_seed_dc_env(
 
 #ifndef TARGET_G3_1400
 /* N3 DC-fit tuning, set live with w32 (0 = default): [0] probe spacing A, [1] spacing B (both odd),
- * [2] 1 = copy each segment to SRAM before fitting and demodulating (fewer uncached SHARERAM reads). */
+ * [2] 1 = copy each segment to SRAM first (measured slower: SRAM is not much faster than SHARERAM),
+ * [3] segment length in samples (multiple of 12, 120..8184; 0 = N3_DCF_SEG). */
 static volatile uint32_t g_dcf_cfg[4] __attribute__((used));
-#define DCF_PA ((g_dcf_cfg[0] | 1u) > 1u ? (g_dcf_cfg[0] | 1u) : 27u)
-#define DCF_PB ((g_dcf_cfg[1] | 1u) > 1u ? (g_dcf_cfg[1] | 1u) : 37u)
+#define DCF_PA ((g_dcf_cfg[0] | 1u) > 1u ? (g_dcf_cfg[0] | 1u) : 37u)   /* N3 default 37/91: fits the M7 */
+#define DCF_PB ((g_dcf_cfg[1] | 1u) > 1u ? (g_dcf_cfg[1] | 1u) : 91u)
 #endif
 #include "s2_dcf.h"   /* G3: CP offload DC segments; N3: burst_pack_fm_i8_dcf below */
 
@@ -1464,10 +1465,12 @@ static __attribute__((noinline)) void burst_pack_fm_i8_dcf(
 {
     static uint32_t seg_buf[N3_DCF_SEG * 2u] __attribute__((aligned(32)));
     const int copy = g_dcf_cfg[2] != 0u;
+    uint32_t seg_max = (g_dcf_cfg[3] / 12u) * 12u;          /* live segment length, 0 = N3_DCF_SEG */
+    if (seg_max < 120u || seg_max > 8184u || copy) seg_max = N3_DCF_SEG;
     uint32_t off = 0u;
     while (off < take) {
         uint32_t len = take - off;
-        if (len > N3_DCF_SEG) len = N3_DCF_SEG;
+        if (len > seg_max) len = seg_max;
         uint32_t cut = 0u;
         const uint32_t *s = src + off * 2u;
         const uint32_t c0 = DWT_CYCCNT_REG;
