@@ -67,3 +67,10 @@ from the afternoon matches CH1 almost register for register; the readback path i
 Decisive test (needs the whoop): `tools/coarse_test.py` sets r25/r2d = 0x16 on CH1, CH0 and both and
 reports whoop signal RMS per antenna with readbacks. Signal up ~25 dB with the floor unchanged = the
 missing front-end gain.
+
+Coarse test result (whoop steady at 1 m, 25 mW, -68..-72 dB): CH1 r25/r2d 0x05 -> 0x16 gives +0.6..+1 dB
+(within drift), twice; CH0 reads 0x00 and ignores writes in this radio session. A first run gave +9.5 dB
+but the whoop's signal moved ~20 dB during it (not steady), so it is discarded. Conclusion: neither
+reachable gain register controls the N3 ANT2/ANT3 front end. CH1 sits at r25 = 0x05 (below the table) in
+this session although the daemon assumes 0x17. The real front-end control is still to be found (L1C code,
+needs a live LK dump), or a third RF chip / control lines.
