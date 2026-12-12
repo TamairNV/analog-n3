@@ -1421,8 +1421,50 @@ static __attribute__((noinline)) uint32_t fm_seed_dc_env(
     return (ma > 0xffffu) ? 0xffffu : ma;
 }
 
-#ifdef TARGET_G3_1400
-#include "s2_dcf.h"
+#include "s2_dcf.h"   /* G3: CP offload DC segments; N3: burst_pack_fm_i8_dcf below */
+
+#ifndef TARGET_G3_1400
+/* N3 0900 segment length for the circle-fit DC: <= DCF_TAKE and a multiple of the discriminator's
+ * 12-sample group. */
+#define N3_DCF_SEG 504u
+
+/**
+ * N3 (no CP offload): 1-antenna 10.24 MSPS FM packer with the circle-fit DC tracker of s2_dcf.h instead
+ * of the 8-sample mean tracker of burst_pack_fm_i8_dc. The radio re-programs its DC compensation every
+ * 1 ms; a mean cannot follow it and the residual beats with the carrier (weave pattern, dashed lines and
+ * wavy bands; measured on N3 as a 9-code ripple at the carrier offset in the sync tips). The chunk is
+ * demodulated in segments of <= N3_DCF_SEG samples, each with the DC fitted on its own samples; a DC
+ * step cuts the segment there (rounded down to 12 samples).
+ * @param src          ring samples, 8 B each (sample in the even word)
+ * @param dst32        output, 2 bytes per 3 input samples
+ * @param take         samples, a multiple of 12
+ * @param io_state     FM state (io_state[0] = previous phase byte)
+ * @param st           DC tracker state
+ * @param io_dc_i_q10  running DC I, Q10
+ * @param io_dc_q_q10  running DC Q, Q10
+ * @param io_mean_abs  envelope mean_abs for the AGC
+ */
+static __attribute__((noinline)) void burst_pack_fm_i8_dcf(
+    const uint32_t *src, uint32_t *dst32, uint32_t take, uint32_t io_state[5], dcf_t *st,
+    int32_t *io_dc_i_q10, int32_t *io_dc_q_q10, uint32_t *io_mean_abs)
+{
+    uint32_t off = 0u;
+    while (off < take) {
+        uint32_t len = take - off;
+        if (len > N3_DCF_SEG) len = N3_DCF_SEG;
+        uint32_t cut = 0u;
+        const uint32_t *s = src + off * 2u;
+        const uint32_t dc = dcf_update(s, 2u, len, st, io_dc_i_q10, io_dc_q_q10, io_mean_abs, &cut);
+        if (cut) {
+            cut = (cut / 12u) * 12u;
+            if (cut >= 12u && cut < len) len = cut;
+        }
+        uint32_t agc_q10 = fm_calc_agc_q10(*io_mean_abs ? *io_mean_abs : 256u);
+        uint32_t ctrl    = ((io_state[0] & 0xffu) << 24) | agc_q10;
+        io_state[0] = m7_fm_32_asm(s, dst32 + off / 6u, len / 6u, ctrl, dc, g_atan2_6x6);
+        off += len;
+    }
+}
 #endif
 
 /* Detect 16 B/sample half-updated 2-ant DMA beats ([A[k],B[k-1]], [A[k],B[k]])
@@ -1940,10 +1982,11 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     fm_dc_q10[0] = 0; fm_dc_q10[1] = 0; fm_dc_q10[2] = 0; fm_dc_q10[3] = 0;
     uint32_t fm_ma_ab[2];
     fm_ma_ab[0] = 0u; fm_ma_ab[1] = 0u;
-#ifdef TARGET_G3_1400
-    const int dc_fit = (flags & 16384u) ? 1 : 0;   /* circle-fit DC for the CP offload (daemon set-dcfit) */
-    dcf_t dcf_a, dcf_b;
+    const int dc_fit = (flags & 16384u) ? 1 : 0;   /* circle-fit DC (daemon set-dcfit): G3 CP, N3 1-ant */
+    dcf_t dcf_a;
     dcf_reset(&dcf_a);
+#ifdef TARGET_G3_1400
+    dcf_t dcf_b;
     dcf_reset(&dcf_b);
     cp_ctrl_t *const cpc = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
     uint32_t cp_inflight = 0u;   /* seq of the CP job in flight (dc_fit pipeline), 0 = none */
@@ -2420,7 +2463,14 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 burst_pack_fm_dual(chunk_src, out_ptr32, n_units,
                                    fm_state, fm_dc_q10, fm_ma_ab,
                                    &live_mean_abs, decim2_bw, dup2);
-            } else {
+            }
+#ifndef TARGET_G3_1400
+            else if (dc_fit && !decim2_bw) {
+                burst_pack_fm_i8_dcf(chunk_src, out_ptr32, take, fm_state, &dcf_a,
+                                     &fm_dc_q10[0], &fm_dc_q10[1], &live_mean_abs);
+            }
+#endif
+            else {
                 burst_pack_fm_i8_dc(chunk_src, out_ptr32, n_units,
                                     fm_state, &fm_dc_q10[0], &fm_dc_q10[1],
                                     &live_mean_abs, decim2_bw);

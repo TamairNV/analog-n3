@@ -62,7 +62,8 @@ static double now_s(void) { struct timespec t; clock_gettime(g_wall ? CLOCK_MONO
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) { fprintf(stderr, "usage: %s in.bbd outdir [-n N] [-s first] [-d deint] [-m] [-t] [-D] [-H]\n", argv[0]); return 1; }
+    if (argc < 3) { fprintf(stderr, "usage: %s in.bbd outdir [-n N] [-s first] [-d deint] [-m] [-t] [-D] [-H] [-S sat%] [-f fs_hz]\n", argv[0]); return 1; }
+    unsigned fs_hz = 15360000u;   /* -f: input rate (N3 AP path: 10240000) */
     int nwrite = 8, first = 0, deint = 0, mono = 0, deadline = 0, no_tnr = 0, sat = 0, fp16 = 0;   /* -D: close a field early while the head is in a hole, as the daemon's deadline does */
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "-n") && i + 1 < argc) nwrite = atoi(argv[++i]);
@@ -72,6 +73,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-N")) no_tnr = 1;
         else if (!strcmp(argv[i], "-H")) fp16 = 1;   /* half-precision render (CPU must have FEAT_FP16) */
         else if (!strcmp(argv[i], "-S") && i + 1 < argc) sat = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-f") && i + 1 < argc) fs_hz = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "-t")) g_wall = 1;
         else if (!strcmp(argv[i], "-D")) deadline = 1;
     }
@@ -97,7 +99,7 @@ int main(int argc, char **argv)
     }
 
     cvbs_t *d = calloc(1, cvbs_sizeof());
-    cvbs_cfg_t cfg = { 15360000u, CVBS_AUTO, mono ? CVBS_MODE_MONO : CVBS_MODE_COLOR, deint, 0, 1, 0 };
+    cvbs_cfg_t cfg = { fs_hz, CVBS_AUTO, mono ? CVBS_MODE_MONO : CVBS_MODE_COLOR, deint, 0, 1, 0 };
     if (g_wall) {                       /* -t: 3 threads, wall-clock timing */
         pthread_t th;
         pthread_create(&th, 0, helper, (void *)1L);
