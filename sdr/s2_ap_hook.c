@@ -761,6 +761,9 @@ static uint32_t set_bw_code(uint32_t bw)
     }
     return REG32(L1C_RF_CUR_NF);
 #else
+    /* N3 (2026-12-12): with byte 2 = 5 (0x00050402) the analog tune still runs at 15.36 MSPS; setting byte 1
+     * to 5 as well (0x00050502) crashes the radio at every stream start. 20 MHz on the N3 needs the L1C
+     * bandwidth path found first. */
     uint32_t cur = REG32(L1C_SCAN_BW);
     REG32(L1C_SCAN_BW) = (cur & 0x0000ffffu) | (bw << 16);
     __asm__ volatile("dsb sy\n\t" ::: "memory");
