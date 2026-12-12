@@ -2342,7 +2342,7 @@ static volatile u32 g_dcfit = 1u;
 #define FM_FLAG_WIDE20  32768u
 #define FM_FLAG_RING_LK 65536u   /* RXDFE ring in AP LK-SRAM 0x61100000 (512 KiB, 1 antenna) */
 static volatile int g_rx_bw20 = 0;      /* wish: 1 = 20 MHz */
-static volatile int g_ring_lk = 0;      /* wish: 1 = LK-SRAM ring (set-ringlk) */
+static volatile int g_ring_lk = 1;      /* 1 = LK-SRAM ring (set-ringlk 0|1); default since 2026-12-12 */
 static int g_bw_applied = 4;            /* bandwidth code of the last setup (4 = 10 MHz, 5 = 20 MHz) */
 static u32 g_bw20_base = 0u;            /* asel base of the RXDFE pair that ticks at bw=5: 0 = 2/3, 2 = 0/1 */
 

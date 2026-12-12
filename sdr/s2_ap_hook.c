@@ -1439,8 +1439,11 @@ static __attribute__((noinline)) uint32_t fm_seed_dc_env(
  * [2] 1 = copy each segment to SRAM first (measured slower: SRAM is not much faster than SHARERAM),
  * [3] segment length in samples (multiple of 12, 120..8184; 0 = N3_DCF_SEG). */
 static volatile uint32_t g_dcf_cfg[4] __attribute__((used));
-#define DCF_PA ((g_dcf_cfg[0] | 1u) > 1u ? (g_dcf_cfg[0] | 1u) : 37u)   /* N3 default 37/91: fits the M7 */
-#define DCF_PB ((g_dcf_cfg[1] | 1u) > 1u ? (g_dcf_cfg[1] | 1u) : 91u)
+/* Default probe spacing: 27/37 with the LK-SRAM ring (fit ~7 + demod ~23 cycles per sample), 37/91 with the
+ * slower SHARERAM ring (demod ~35 leaves no room for more probes). g_dcf_cfg[0..1] override both. */
+static volatile uint32_t g_dcf_lk;   /* the current stream reads the LK-SRAM ring */
+#define DCF_PA ((g_dcf_cfg[0] | 1u) > 1u ? (g_dcf_cfg[0] | 1u) : (g_dcf_lk ? 27u : 37u))
+#define DCF_PB ((g_dcf_cfg[1] | 1u) > 1u ? (g_dcf_cfg[1] | 1u) : (g_dcf_lk ? 37u : 91u))
 #endif
 #include "s2_dcf.h"   /* G3: CP offload DC segments; N3: burst_pack_fm_i8_dcf below */
 
@@ -2134,6 +2137,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
      * larger than the 6 ms snap + 32768-sample lap margin. */
     const uint32_t ring_base = ring_lk ? LK_SRAM_RING_BASE : 0x732a0000u;
     const uint32_t ring_len  = ring_lk ? LK_SRAM_RING_LEN : 0x00117000u;
+    g_dcf_lk = (uint32_t)ring_lk;
 #endif
     uint32_t ant_mask = ant_sel_to_mask(ant_sel);
     const int      dual_mrc       = (popcount4(ant_mask) == 2u) ? 1 : 0;
