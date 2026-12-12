@@ -1908,10 +1908,21 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     if (bw_code >= 1u && bw_code <= 6u) (void)set_bw_code(bw_code);
 #endif
 
+#ifdef TARGET_G3_1400
     const uint32_t ring_base = IQ_DUMP_DST;
     /* 0x00135000 = 1,265,664 B: exact multiple of 32, 64, 96, 128, 192, AND 256 B;
      * stays strictly within 0x73280000..0x733b4fff (44 KiB below Ch0 & 100% in CP R10)! */
     const uint32_t ring_len  = 0x00135000u;
+#else
+    /* N3 0900: IQ_DUMP_DST (0x731d8000) runs through the stock RXDFE/DSP sample buffers at
+     * 0x73200000..0x7329dfff (L1C2 decode buffers 0x73200000/0x7321e000/0x7323c000/0x7325a000/0x73280000,
+     * stock writes seen live at 0x73200000..0x7321e000). Each ring lap then read a slice of stock samples:
+     * 1-2 torn lines per field even at -62 dB. Ring moved above them, inside the shared dump area
+     * (ends 0x733b7000 < 0x733c0000). 0x117000 = 1,142,784 B (9.3 ms), a multiple of 96 and 256 B, and
+     * larger than the 6 ms snap + 32768-sample lap margin. */
+    const uint32_t ring_base = 0x732a0000u;
+    const uint32_t ring_len  = 0x00117000u;
+#endif
     uint32_t ant_mask = ant_sel_to_mask(ant_sel);
     const int      dual_mrc       = (popcount4(ant_mask) == 2u) ? 1 : 0;
     const uint32_t expected_ctl   = 1u | (1u << 8) | (ant_mask << 16);
