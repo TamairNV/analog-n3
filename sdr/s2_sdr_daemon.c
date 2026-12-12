@@ -4286,6 +4286,21 @@ int c_main(int argc, char **argv)
 
                     /* LNA-aware Closed-loop Hardware RFIC AGC (now unlocks idx=13 +4.9 dB boost for long range!):
                      * epoch is 4 fields (~82 ms PAL / ~68 ms NTSC), so streaks are 2-5 epochs */
+                    /* N3 0900 late lock: CMD_TUNE_5G can time out (status 0xe0000003) while the radio settles on
+                     * the channel a few seconds later. Poll CUR_NF once a second and apply the seize fix then. */
+                    if (!g_seize_on && last_tuned_nf) {
+                        static u64 s_late_lock_us;
+                        u64 t_ll = now_us();
+                        if (t_ll - s_late_lock_us >= 1000000ULL) {
+                            u32 cnf = 0u;
+                            s_late_lock_us = t_ll;
+                            if (s2_cmd(fd, CMD_R32, 0x71238dacu, 1u, 0, 0, &rsp, &cnf, 4u, 500) == 0 &&
+                                rsp.len >= 4u && (cnf >> 16) == last_tuned_nf) {
+                                seize_apply(fd, last_tuned_nf, last_tuned_nf);
+                            }
+                        }
+                    }
+
                     if (g_rf_gain_mode == 0 && !g_n3_0900) { /* N3 0900: no AUTO steps (see seize_apply) */
                         u32 up_thr = (g_rf_gain_idx == 12) ? 95u :
                                      ((g_rf_gain_idx == 4) ? 85u : ((g_rf_gain_idx < 4) ? 115u : 175u));
