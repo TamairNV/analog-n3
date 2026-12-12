@@ -26,6 +26,23 @@
 #define DCF_STEPD  30    /* same, for an ungated fit to count as a step */
 #define DCF_HOT    6u    /* fits after a step that are taken over directly (settling) */
 #define DCF_TAKE   512u  /* segment length: one fit per half line */
+/* Circle tolerances on |z - c|^2 - r^2: r^2 >> SH + ADD. Gate = fit probes (SH - 1 while settling),
+ * OFF = step search. ADD is the receiver noise term: noise spreads |z - c|^2 by ~2 r sigma, so at the N3's
+ * small carrier (r 15..60 counts, sigma ~1.4) the relative term alone threw out good probes and cut on
+ * noise. 256 ~ 3 sigma at r = 30; negligible on the G3 (r ~500+). tools/dcfsim/dcf_sim.py, 2026-12-12:
+ * FM error at r = 30 / 15: 7.6 / 13.6 codes with 64, 6.0 / 10.9 with 256; test_dcf unchanged. */
+#ifndef DCF_GATE_SH
+#define DCF_GATE_SH 3u
+#endif
+#ifndef DCF_GATE_ADD
+#define DCF_GATE_ADD 256u
+#endif
+#ifndef DCF_OFF_SH
+#define DCF_OFF_SH 3u
+#endif
+#ifndef DCF_OFF_ADD
+#define DCF_OFF_ADD 256u
+#endif
 #ifndef DCF_PA            /* probe spacing, alternately PA and PB samples (both odd) */
 #define DCF_PA 27u
 #define DCF_PB 37u
@@ -117,7 +134,7 @@ static uint32_t dcf_off(uint32_t w, int32_t cx, int32_t cy, uint32_t r2)
     int32_t dq = (int16_t)(w >> 16) - cy;
     uint32_t d2 = (uint32_t)(di * di) + (uint32_t)(dq * dq);
     uint32_t e = (d2 > r2) ? d2 - r2 : r2 - d2;
-    return (e > (r2 >> 3) + 64u) ? 1u : 0u;
+    return (e > (r2 >> DCF_OFF_SH) + DCF_OFF_ADD) ? 1u : 0u;
 }
 
 /* First sample of the chunk that is no longer on the circle (cx, cy, r2): the first probe off the
@@ -172,7 +189,8 @@ static __attribute__((noinline)) uint32_t dcf_update(
     uint32_t es = st->es, en = st->en, sp = st->sp, ng = st->ng;
     uint32_t hot = st->hot, raw = st->raw, r2 = st->r2, tail = 0u;
     /* radius gate: 6 % (12 % while the offset settles), open without a known radius */
-    const uint32_t gate = (raw == 0u && r2 != 0u) ? (r2 >> (hot ? 2 : 3)) + 64u : 0xffffffffu;
+    const uint32_t gate = (raw == 0u && r2 != 0u) ? (r2 >> (hot ? DCF_GATE_SH - 1u : DCF_GATE_SH)) + DCF_GATE_ADD
+                                                  : 0xffffffffu;
     int64_t l0 = st->l[0], l1 = st->l[1], l2 = st->l[2], l3 = st->l[3], l4 = st->l[4];
     const uint32_t pa = DCF_PA, pb = DCF_PB;      /* read once: DCF_PA may be a live setting */
     for (; k < n_samps; k += (k & 1u) ? pb : pa) {
