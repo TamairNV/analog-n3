@@ -1070,6 +1070,11 @@ static const char *ant_chain_name(u32 idx)
 static u32 g_live_fps = 0u;
 static u64 g_fps_win_us = 0ULL;
 static u32 g_fps_win_cnt = 0u;
+/** Analog radio link down (USB error, recovery under way): the paused decode worker draws static meanwhile,
+ *  so the goggles never hold the last picture. Set by the main loop, read by the worker. */
+static volatile u32 g_bb_nolink = 0u;
+/** When the last picture went out (render_live_video_band), for the [gap] log. */
+static u64 g_last_render_us = 0ULL;
 static u32 g_auto_ant_idx = 3u;  /* Start on RX1 (0x02), probe all 4 chains on lock */
 static s32 g_finetune_nf = 0;
 static volatile int g_locked_ntsc = 0;
@@ -1245,6 +1250,17 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
                                    u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes)
 {
     u64 tnow = now_us();
+    if (g_last_render_us != 0ULL && tnow - g_last_render_us >= 250000ULL) {
+        /* the screen held one picture this long: say so, the cause is in the lines around it */
+        char gb[96], *gp = gb;
+        gp = buf_str(gp, "[gap] no new picture for ");
+        gp = buf_u64(gp, (tnow - g_last_render_us) / 1000ULL);
+        gp = buf_str(gp, " ms, nolink=");
+        gp = buf_u64(gp, (u64)__atomic_load_n(&g_bb_nolink, __ATOMIC_RELAXED));
+        *gp++ = '\n';
+        sys_write(1, gb, (size_t)(gp - gb));
+    }
+    g_last_render_us = tnow;
     if (g_fps_win_us == 0ULL) {
         g_fps_win_us = tnow;
         g_fps_win_cnt = 1u;
@@ -3046,6 +3062,10 @@ static void bb_view(cvbs_view_t *v)
 /* A field still open when its next strip is this late (past the time its last sample was due) closes now, its
  * missing rows concealed: a radio seize stalls the stream for 6 ms, and waiting would show it a field later. */
 #define FIELD_LATE_US 2500ULL
+/** Static frame interval while the stream is stopped or the link is down (~25 FPS). */
+#define NOLINK_FRAME_US 40000ULL
+/** No new samples for this long between fields: the stream stalled, show static meanwhile. */
+#define STALL_US 150000ULL
 
 /* Decode worker: strips as the stream arrives (cvbs_need / cvbs_step), staged rows to SHM3 as they finish,
  * each field presented when it closes. No lock: static after 120 ms (the last field holds until then). */
@@ -3057,6 +3077,7 @@ static void demod_worker_main(void)
     u32 conc_seen = 0u;
     u64 epoch_us = 0ULL, snow_us = 0ULL;
     u32 snow_n = 0u;
+    int stall_logged = 0;
     /* [perf], over 128 fields */
     u32 p_fields = 0u, p_steps = 0u, p_late = 0u, p_conc = 0u, p_err[8] = { 0u };
     u64 p_dec_us = 0ULL, p_ren_us = 0ULL, p_arr_us = 0ULL;
@@ -3076,7 +3097,29 @@ static void demod_worker_main(void)
             u32 wseq = __atomic_load_n(&g_bb_wake_seq, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&g_bb_pause_req, __ATOMIC_ACQUIRE) ||
                 !__atomic_load_n(&g_bb_active, __ATOMIC_ACQUIRE)) {
-                futex_wait(&g_bb_wake_seq, wseq);
+                if (__atomic_load_n(&g_bb_nolink, __ATOMIC_ACQUIRE)) {
+                    /* radio link down: ~25 FPS static from the stale ring (offset moves with seq) */
+                    futex_wait_us(&g_bb_wake_seq, wseq, NOLINK_FRAME_US);
+                    if (__atomic_load_n(&g_bb_nolink, __ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&g_bb_pause_req, __ATOMIC_ACQUIRE)) {
+                        const u64 tn = now_us();
+                        if (tn - snow_us >= NOLINK_FRAME_US) {
+                            snow_us = tn;
+                            g_pipe_dbm = -110;
+                            g_pipe_hsync = 0u;
+                            u32 fnum = ++g_pipe_frames;
+                            render_live_video_band(__atomic_load_n(&g_bb_freq, __ATOMIC_RELAXED),
+                                                   BAND_NAMES[__atomic_load_n(&g_bb_band, __ATOMIC_RELAXED) % 11u],
+                                                   __atomic_load_n(&g_bb_ch, __ATOMIC_RELAXED), -110,
+                                                   __atomic_load_n(&g_bb_ant, __ATOMIC_RELAXED), 0u,
+                                                   ++g_shm_seq_counter, 0, (const s8 *)g_bb_ring, BB_RING_SZ);
+                            if ((++snow_n & 15u) == 1u)
+                                write_analog_status(0, -110, fnum, (u32)((tn - g_pipe_t_start) / 1000000ULL));
+                        }
+                    }
+                } else {
+                    futex_wait(&g_bb_wake_seq, wseq);
+                }
             }
             continue;
         }
@@ -3115,10 +3158,26 @@ static void demod_worker_main(void)
         if (need) {
             const u64 wr = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
             if (wr < need) {
-                u64 dl = 0ULL;
-                if (field_rows > 0) dl = now_us() + (need - wr) * 1000000ULL / g_cv_fs + FIELD_LATE_US;
+                const u64 tw = now_us();
+                u64 dl = tw + (need - wr) * 1000000ULL / g_cv_fs + FIELD_LATE_US;
+                if (field_rows == 0) dl += STALL_US;   /* between fields nothing is late, but samples stopped */
                 int w = bb_wait_for_wr(need, seen_epoch, dl);
                 if (w == 0) continue;
+                if (w == 2 && field_rows == 0) {
+                    /* no samples for STALL_US (USB stall before an error is declared): static, then wait on */
+                    const u64 tn = now_us();
+                    if (tn - snow_us >= NOLINK_FRAME_US && tn - g_last_render_us >= STALL_US) {
+                        if (!stall_logged) { out_str("[stall] stream stopped, showing static\n"); stall_logged = 1; }
+                        snow_us = tn;
+                        g_pipe_dbm = -110;
+                        g_pipe_hsync = 0u;
+                        ++g_pipe_frames;
+                        render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, -110, cur_ant, 0u,
+                                               ++g_shm_seq_counter, 0, (const s8 *)g_bb_ring, BB_RING_SZ);
+                    }
+                    continue;
+                }
+                stall_logged = 0;
                 late = (w == 2);
             }
         }
@@ -3590,6 +3649,7 @@ int c_main(int argc, char **argv)
                      __ATOMIC_RELEASE);
 
     for (;;) {
+        if (cur_mode != 1 || fd >= 0) __atomic_store_n(&g_bb_nolink, 0u, __ATOMIC_RELEASE);
         /* 1. Check /data/local/tmp/odji/menu.cmd (from native "ODJI" sidebar entry via mod_menu_inject) */
         {
             char mbuf[64];
@@ -3765,6 +3825,7 @@ int c_main(int argc, char **argv)
                                 }
                             } else {
                                 cur_mode = 0;
+                                __atomic_store_n(&g_bb_nolink, 0u, __ATOMIC_RELEASE);
                                 write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
                             }
                         } else if (starts_with(line, "set-mode digital")) {
@@ -3773,6 +3834,7 @@ int c_main(int argc, char **argv)
                                 sleep_ms(20);
                             int was_active = (cur_mode != 0 || g_rf_hooked != 0);
                             cur_mode = 0;
+                            __atomic_store_n(&g_bb_nolink, 0u, __ATOMIC_RELEASE);
                             last_tuned_nf = 0u;
                             dup_streak = 0u;
                             dup_fix_tries = 0u;
@@ -3818,6 +3880,7 @@ int c_main(int argc, char **argv)
                                 if (want_digital) {
                                     __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                                     cur_mode = 0;
+                                    __atomic_store_n(&g_bb_nolink, 0u, __ATOMIC_RELEASE);
                                     last_tuned_nf = 0u;
                                     dup_streak = 0u;
                                     dup_fix_tries = 0u;
@@ -4449,6 +4512,7 @@ int c_main(int argc, char **argv)
                         g_ant_probe_rem = 1u;
                         out_str("[sdr] DUAL lost the radio -> best single antenna until antenna/mode change\n");
                     }
+                    __atomic_store_n(&g_bb_nolink, 1u, __ATOMIC_RELEASE);   /* static during the recovery */
                     bb_pause_worker();
                     bb_signal_epoch(0);
                     close_sparrow2_bulk10(fd);
@@ -4485,6 +4549,7 @@ int c_main(int argc, char **argv)
         } else if (cur_mode == 1 && fd < 0) {
             /* Analog mode USB lost (transient glitch or Sparrow2 reset): NEVER freeze silently!
              * First try fast re-probe twice; if hook is gone, automatically re-run volatile RF setup. */
+            __atomic_store_n(&g_bb_nolink, 1u, __ATOMIC_RELEASE);   /* the worker draws static meanwhile */
             if (__atomic_load_n(&g_bb_active, __ATOMIC_RELAXED)) bb_pause_worker();
             u64 tnow = now_us();
             if (last_recov_us == 0ULL || (tnow - last_recov_us) >= 1500000ULL) {
@@ -4532,6 +4597,7 @@ int c_main(int argc, char **argv)
                     pipe_pending_reset = 1;
                     g_usb_2k_framing = 0;
                     g_spec_disabled = 0; /* fresh link: pipelining may work again */
+                    __atomic_store_n(&g_bb_nolink, 0u, __ATOMIC_RELEASE);
                     out_str("s2_sdr_daemon: Analog RF auto-recovered!\n");
                 } else {
                     write_analog_status(0, -110, frames, (u32)((tnow - t_start) / 1000000ULL));
@@ -4540,7 +4606,9 @@ int c_main(int argc, char **argv)
             sleep_ms(50);
         } else {
             /* Digital mode: keep demod worker paused + lightweight idle poll */
+            __atomic_store_n(&g_bb_nolink, 0u, __ATOMIC_RELEASE);
             if (__atomic_load_n(&g_bb_active, __ATOMIC_RELAXED)) bb_pause_worker();
+            g_last_render_us = 0ULL;   /* worker parked: no [gap] for the time spent in digital */
             if (g_spec_pending && fd >= 0 && spec_consume(fd, 3000) != 0) {
                 close_sparrow2_bulk10(fd);
                 fd = -1;

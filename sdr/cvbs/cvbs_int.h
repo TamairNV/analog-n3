@@ -97,6 +97,7 @@ struct cvbs {
     int      rows;                   /* active rows of the current standard */
     uint32_t *fb;                                 /* current field: one of fbuf, rotating with hist */
     uint8_t  row_ok[CVBS_H_MAX];     /* 1 decoded, 2 concealed, 0 pending */
+    uint8_t  held[CVBS_H_MAX];       /* fields in a row this row repeated the held picture (max HOLD_MAX) */
 #define NHIST 4
     uint32_t fbuf[NHIST + 1][CVBS_W * CVBS_H_MAX]; /* the current field and the history, no copies */
     uint32_t *hist[NHIST], *spare;               /* presented fields, ring: hist[hh] newest; spare = evicted */

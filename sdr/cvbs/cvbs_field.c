@@ -2,6 +2,9 @@
 #include "cvbs_int.h"
 #include "cvbs_math.h"
 
+/** Fields a concealed row may repeat the held picture before it falls back to interpolation. */
+#define HOLD_MAX 2
+
 #define W CVBS_W
 
 static inline int luma8(uint32_t p) { return (int)((((p >> 16) & 255) + 2 * ((p >> 8) & 255) + (p & 255)) >> 2); }
@@ -85,7 +88,8 @@ static void fill_gap(cvbs_t *d, int a, int b)
         uint32_t *row = d->fb + y * W;
         const int wy = (ua >= 0 && lb >= 0) ? (y - ua) * 256 / (lb - ua) : 0;
         const uint32_t *UA = d->fb + (ua >= 0 ? ua : lb >= 0 ? lb : 0) * W, *LB = d->fb + (lb >= 0 ? lb : ua >= 0 ? ua : 0) * W;
-        if (H1 && !cut) {
+        if (H1 && !cut && d->held[y] < HOLD_MAX) {
+            d->held[y]++;
             if (d->il_score < 2 || p1 == d->par) {
                 m_copy32(row, H1 + clampi(y, 0, h - 1) * W, W);
             } else {                                /* half-line interpolated (see src_px) */
@@ -140,6 +144,8 @@ static void fill_gap(cvbs_t *d, int a, int b)
     d->st.cuts += (uint32_t)(cut && !cont);
 }
 
+/* After HOLD_MAX held fields a row stops repeating the old picture (interpolated, or dark when nothing near it
+ * decoded): a picture frozen through an outage looks like live video to the pilot. */
 void cvbs_conceal(cvbs_t *d, int r0, int r1)
 {
     for (int y = r0; y < r1;) {

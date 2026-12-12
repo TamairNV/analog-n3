@@ -18,6 +18,7 @@ typedef struct {
     double fs, cnr_db, chroma_att;
     double hole_every_ms;          /* 0 = no holes */
     int    picture;                /* 0 bars/gradient/step, 1 moving bar */
+    double long_hole_at_ms, long_hole_ms;   /* one long gap (radio or USB outage), 0 = none */
 } gen_t;
 
 static const float BARS[8][3] = { {.75f,.75f,.75f}, {.75f,.75f,0}, {0,.75f,.75f}, {0,.75f,0},
@@ -139,6 +140,11 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
         for (double t = 7.3e-3; t * g->fs + 0.006 * g->fs < n && nh < 64; t += g->hole_every_ms * 1e-3 * (0.8 + 0.4 * (nh % 3) / 2.0)) {
             holes[nh].s = (uint64_t)(t * g->fs); holes[nh].e = holes[nh].s + (uint64_t)(0.006 * g->fs); nh++;
         }
+    }
+    if (g->long_hole_ms > 0 && nh < 64) {          /* tests use it alone: the list stays sorted */
+        holes[nh].s = (uint64_t)(g->long_hole_at_ms * 1e-3 * g->fs);
+        holes[nh].e = holes[nh].s + (uint64_t)(g->long_hole_ms * 1e-3 * g->fs);
+        nh++;
     }
     cvbs_view_t v = { ring, RING - 1, 0, 0, holes, 0 };
     run_t r = {0};
@@ -289,6 +295,24 @@ static void check_motion(const cvbs_t *d, int idx, void *ctx)
     m->checked++;
 }
 
+/* long gap: fields wholly inside it may repeat the last picture for at most 2 fields, then go dark (a frozen
+ * picture during an outage looks like live video to the pilot) */
+typedef struct { uint32_t conc_prev; int full, held; } fz_t;
+static void check_freeze(const cvbs_t *d, int idx, void *ctx)
+{
+    fz_t *z = (fz_t *)ctx;
+    int rows, par;
+    const uint32_t *fb = cvbs_field(d, &rows, &par);
+    const uint32_t conc = cvbs_stats(d)->rows_concealed, dc = conc - z->conc_prev;
+    z->conc_prev = conc;
+    if (idx < 4 || (int)dc < rows) return;                   /* only fields with every row concealed */
+    long bright = 0;
+    for (int i = 0; i < 640 * rows; i++) bright += ((fb[i] >> 8) & 255) > 128;
+    z->full++;
+    z->held += bright > 640L * rows / 40;                    /* the bar (40 of 640 px) still on screen */
+    if (g_verbose) printf("    field %d all concealed, bright %ld\n", idx, bright);
+}
+
 int main(int argc, char **argv)
 {
     g_verbose = argc > 1 ? atoi(argv[1]) : 0;
@@ -305,6 +329,14 @@ int main(int argc, char **argv)
         run_t r = run(&g, (long)(0.3 * 15.36e6), check_motion, &m);
         printf("%-26s fields %2d conc %4.1f%%  worst bar-width error %.2f\n", "NTSC motion + holes", r.fields, 100 * r.conc, m.worst);
         CHECK(m.worst < 0.6, "motion concealment (held one field): bar width off by %.2f", m.worst);
+    }
+    {
+        gen_t g = { &CVBS_STD_NTSC_M, 15.36e6, 0, 0.6, 0, 1, 150.0, 200.0 };
+        fz_t z = {0, 0, 0};
+        run_t r = run(&g, (long)(0.5 * 15.36e6), check_freeze, &z);
+        printf("%-26s fields %2d all-concealed %d, still showing the picture %d\n", "NTSC 200 ms outage", r.fields, z.full, z.held);
+        CHECK(z.full >= 8, "outage: only %d fully concealed fields", z.full);
+        CHECK(z.held <= 2, "outage: last picture held for %d fields (want <= 2)", z.held);
     }
     printf(fails ? "cvbs: %d FAILED\n" : "cvbs: ALL PASS\n", fails);
     return fails != 0;

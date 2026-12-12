@@ -33,7 +33,7 @@ void cvbs_reset(cvbs_t *d)
     d->eh_n = d->eh_w = 0;
     d->need = 0;
     drop_lines(d);
-    for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = 0;
+    for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = d->held[y] = 0;
 }
 
 void cvbs_init(cvbs_t *d, const cvbs_cfg_t *cfg)
@@ -175,6 +175,7 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
             cvbs_line_render(d, lam, &d->rowc[r], &d->scr[sl & (NSL - 1)], d->fb + r * CVBS_W,
                              d->cfg.no_tnr ? 0 : d->yh[p] + r * CVBS_W, d->yh_ok[p]);
             d->row_ok[r] = 1;
+            d->held[r] = 0;
         } else {
             d->row_ok[r] = 0;
         }
