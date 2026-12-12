@@ -47,3 +47,6 @@ could add up to about 20 dB, roughly 10x the range, before antenna noise becomes
   switch on the TX side). Next: diff Sparrow2 control/GPIO registers between stock digital and analog mode.
 - The seize fix must be applied after the first tune: applied at setup it blocks tune lock
   (status 0xe0000003, cur_nf stuck at 0x0a00).
+- Caveat: the whoop was armed (25 -> 400 mW, +12 dB) for part of the CH0 SNR test, which explains the second
+  stock run (23 -> 84 counts). Either way 0x58 shows no SNR gain, and ~29 dB SNR at 1 m with 400 mW makes the
+  front-end loss closer to 40 dB. The range walk was at 25 mW (not armed).
