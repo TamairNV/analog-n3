@@ -31,3 +31,19 @@ could add up to about 20 dB, roughly 10x the range, before antenna noise becomes
 `python tools/iq_floor.py --fs 61.44e6 logs/rf/adc/*_raw*.iq` and the 30.72 MSPS `*_post*.iq`:
 - raw ADC also near its floor: the analog gain is too low, so look for the real gain stage;
 - raw ADC well above its floor: the digital chain loses it, so look at the RXDFE register dumps.
+
+## Results 2026-12-12 (whoop at 1 m, R5)
+
+- ADC tap: raw ADC floor 2.3 counts, whoop ~35 counts (ANT2): ~24 dB. Post-filter 1.7 vs 22-43: 22-28 dB. The
+  digital chain does not lose the signal; the margin is already small at the ADC.
+- CH0 (0x52008800) is readable on N3 (128 non-zero registers, same 8-register-per-path layout as CH1; r21=0x7c,
+  r25=0x48, r2d=0x47; r26/27 and r2e/2f drift, likely DC calibration). The "CH0 unused" assumption is wrong.
+- CH0 r25 (ANT2) and r2d (ANT3), bits 4:3, are a real gain field: floor 2.9 (stock 0x48) -> 22 (0x50) -> 88
+  (0x58), broadband, not a spur. Writes persist (not undone by the stock refresh).
+- With the whoop on, signal and floor rise together: SNR stock 18-29 dB, 0x50 16-20 dB, 0x58 24-25 dB (the
+  whoop itself varies ~10 dB). So this is a gain after the noise-setting stage: no range benefit.
+- Link budget: 25 mW at 1 m should arrive at ~-35 dBm, ~60 dB above a typical receiver noise floor; we see
+  20-30 dB. About 30-40 dB is lost at the very front (antenna switch, external LNA/FEM not enabled, or T/R
+  switch on the TX side). Next: diff Sparrow2 control/GPIO registers between stock digital and analog mode.
+- The seize fix must be applied after the first tune: applied at setup it blocks tune lock
+  (status 0xe0000003, cur_nf stuck at 0x0a00).
