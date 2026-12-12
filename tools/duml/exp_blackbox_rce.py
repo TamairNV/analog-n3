@@ -66,12 +66,16 @@ def build_payload(client_string: str) -> bytes:
 
 
 def device_alive() -> bool:
+    """True if 2ca3:0020 is on the bus. Uses pyusb so it also works on Windows."""
     try:
-        out = subprocess.run(["lsusb", "-d", "2ca3:0020"],
-                             capture_output=True, text=True, timeout=5).stdout
-        return bool(out.strip())
+        return UsbTransport.present()
     except Exception:                                        # noqa: BLE001
-        return False
+        try:
+            out = subprocess.run(["lsusb", "-d", "2ca3:0020"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            return bool(out.strip())
+        except Exception:                                    # noqa: BLE001
+            return False
 
 
 def main():

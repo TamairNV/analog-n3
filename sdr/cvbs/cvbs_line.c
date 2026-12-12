@@ -86,7 +86,7 @@ static double line_phase(const cvbs_std_t *S, int64_t lam)
 #if defined(__aarch64__)
 /* cvbs_line_load's input stage in half precision (cfg.fp16): clamp, FM click removal and the 8-tap interpolation,
  * 8 output pixels per pass (one 8-lane multiply each, then a pairwise-add tree). Returns the click count. */
-__attribute__((target("fullfp16")))
+__attribute__((target("fullfp16,neon")))
 static int load_px_f16(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b2, int nin, float lo, float hi, float sg,
                        float spk, float agree, uint64_t P, uint64_t Q, cvbs_scr_t *sc, float *px)
 {
@@ -379,7 +379,7 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
 #define CF _Float16
 #define RNAME render_f16
 #define RSUF _f16
-#define RATTR __attribute__((target("fullfp16")))
+#define RATTR __attribute__((target("fullfp16,neon")))
 #include "cvbs_render.inc"
 #undef CF
 #undef RNAME

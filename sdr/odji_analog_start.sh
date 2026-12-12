@@ -64,7 +64,7 @@ fi
 
 if [ "$MODE" = "stop" ]; then
     echo "[1/3] Stopping s2_sdr_daemon and clearing volatile UI state..."
-    adb_sh "pkill -x s2_sdr_daemon 2>/dev/null || killall s2_sdr_daemon 2>/dev/null || true; rm -f /data/local/tmp/odji/analog-on /tmp/odji-sdr-canvas.bin /tmp/odji-rf-popup.txt"
+    adb_sh "pkill -x s2_sdr_daemon 2>/dev/null || killall s2_sdr_daemon 2>/dev/null || true; rm -f /data/local/tmp/odji/analog-on /data/local/tmp/o/canvas /data/local/tmp/o/rfpu"
     echo "[2/3] Reverting Sparrow2 to stock DJI O4 digital RF (HW reset wipes RAM)..."
     adb_sh 'if [ -x /data/local/tmp/odji/s2_rf_switch.sh ]; then
         /system/bin/sh /data/local/tmp/odji/s2_rf_switch.sh revert
@@ -85,7 +85,7 @@ fi
 # --- MODE: start ---
 PROD="$(adb_sh 'getprop ro.product.device' | tr -d '\r\n')"
 echo "[1/4] Detected goggles: ${PROD:-unknown}. Checking local builds..."
-for req in "$SCRIPT_DIR/s2_ap_hook_g3.bin" "$SCRIPT_DIR/s2_ap_hook.bin" "$SCRIPT_DIR/s2_usb3_ctl" "$SCRIPT_DIR/s2_sdr_daemon" "$SCRIPT_DIR/s2_rf_switch.sh"; do
+for req in "$SCRIPT_DIR/s2_ap_hook_g3.bin" "$SCRIPT_DIR/s2_ap_hook.bin" "$SCRIPT_DIR/die_probe" "$SCRIPT_DIR/s2_usb3_ctl" "$SCRIPT_DIR/s2_sdr_daemon" "$SCRIPT_DIR/s2_rf_switch.sh"; do
     if [ ! -f "$req" ]; then
         echo "ERROR: Missing $req (compile SDR binaries first)" >&2
         exit 1
@@ -99,7 +99,9 @@ $ADB push "$SCRIPT_DIR/s2_sdr_daemon" /data/local/tmp/s2_sdr_daemon >/dev/null
 $ADB push "$SCRIPT_DIR/s2_rf_switch.sh" /data/local/tmp/odji/s2_rf_switch.sh >/dev/null
 $ADB push "$SCRIPT_DIR/s2_ap_hook_g3.bin" /data/local/tmp/odji/s2_ap_hook_g3.bin >/dev/null
 $ADB push "$SCRIPT_DIR/s2_ap_hook.bin" /data/local/tmp/odji/s2_ap_hook.bin >/dev/null
-adb_sh "chmod +x /data/local/tmp/s2_usb3_ctl /data/local/tmp/s2_sdr_daemon /data/local/tmp/odji/s2_rf_switch.sh"
+# s2_rf_switch.sh needs die_probe at /data/local/tmp/die_probe when /vendor/odji is absent (RAM-only).
+$ADB push "$SCRIPT_DIR/die_probe" /data/local/tmp/die_probe >/dev/null
+adb_sh "chmod +x /data/local/tmp/s2_usb3_ctl /data/local/tmp/die_probe /data/local/tmp/s2_sdr_daemon /data/local/tmp/odji/s2_rf_switch.sh"
 
 echo "[3/4] Deploying ODJI UI mods to /data/local/tmp/odji/ (zero /vendor writes)..."
 if [ -f "$REPO_ROOT/mods/build/libodji_loader.so" ]; then
@@ -169,7 +171,7 @@ fi
 echo "[4/4] Starting standalone s2_sdr_daemon (and volatile UI overlay if enabled)..."
 adb_sh '
     pkill -x s2_sdr_daemon 2>/dev/null || killall s2_sdr_daemon 2>/dev/null || true
-    rm -f /data/local/tmp/odji/DISABLED /tmp/odji-rf-popup.txt
+    rm -f /data/local/tmp/odji/DISABLED /data/local/tmp/o/rfpu; mkdir -p /data/local/tmp/o; chmod 777 /data/local/tmp/o
     sleep 0.2
     nohup /data/local/tmp/s2_sdr_daemon --daemon >/data/local/tmp/odji/sdr-daemon.log 2>&1 </dev/null &
     sleep 0.8

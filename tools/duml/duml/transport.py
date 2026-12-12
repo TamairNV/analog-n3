@@ -50,6 +50,38 @@ class UsbTransport:
 
     # -- discovery ---------------------------------------------------------
 
+    @staticmethod
+    def windows_backend():
+        """Return a pyusb libusb0 backend on Windows, or None elsewhere.
+
+        The goggles' bulk interfaces are bound to DJI's libusb-win32 driver, so
+        pyusb needs a libusb0.dll matching this Python's bitness. Looks in
+        ODJI_LIBUSB0_DLL, then installer/libusb0.dll in this repo, then System32.
+        """
+        if sys.platform != "win32":
+            return None
+        import os
+        import usb.backend.libusb0 as libusb0
+        repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        candidates = [
+            os.environ.get("ODJI_LIBUSB0_DLL", ""),
+            os.path.join(repo, "installer", "libusb0.dll"),
+            os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "libusb0.dll"),
+        ]
+        for dll in candidates:
+            if dll and os.path.isfile(dll):
+                be = libusb0.get_backend(find_library=lambda _n, p=dll: p)
+                if be is not None:
+                    return be
+        return libusb0.get_backend()
+
+    @classmethod
+    def present(cls, vid: int = VID_DJI, pid: int = PID_GOGGLES_N3) -> bool:
+        """True if the goggles are on the USB bus (portable replacement for lsusb)."""
+        import usb.core
+        return usb.core.find(idVendor=vid, idProduct=pid,
+                             backend=cls.windows_backend()) is not None
+
     @classmethod
     def find(
         cls,
@@ -74,7 +106,8 @@ class UsbTransport:
                 "pip install pyusb"
             ) from exc
 
-        devs = list(usb.core.find(find_all=True, idVendor=vid, idProduct=pid) or [])
+        devs = list(usb.core.find(find_all=True, idVendor=vid, idProduct=pid,
+                                  backend=cls.windows_backend()) or [])
         if not devs:
             raise TransportError(
                 f"no goggles {vid:04x}:{pid:04x} on USB — connect in PC/OTG "
@@ -152,7 +185,9 @@ class UsbTransport:
         except Exception as exc:
             # pyusb signals USB timeout as USBError with errno ETIMEDOUT;
             # any other error (disconnect, stall, no device) is fatal.
-            if getattr(exc, "errno", None) == 110 or "timed out" in str(exc).lower():
+            # libusb0 on Windows reports "[_usb_reap_async] timeout error" with errno None.
+            msg = str(exc).lower()
+            if getattr(exc, "errno", None) in (110, 116) or "timed out" in msg or "timeout" in msg:
                 return b""
             raise TransportError(f"bulk IN 0x{self.ep_in:02x}: {exc}") from exc
         if data:

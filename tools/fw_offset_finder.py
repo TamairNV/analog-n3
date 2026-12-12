@@ -183,6 +183,12 @@ BASELINE_N3_0900: dict[str, Any] = {
     "l1c_bllk": {
         "L1C_CHECK_ADDR": 0x71047E3C,
     },
+    "l1c2": {
+        "L1C_DUMP_BASE_PTR": 0x71201DDC,
+        "L1C_RXDFE_DUMP_CTL": 0x71202E64,
+        # DSP decode-request send (bl at 0x73052e1e); patched as the aligned word 0x73052e1c f0084620 -> f008e001
+        "dsp_ipc_bl": 0x73052E1E,
+    },
 }
 
 # Non-identifying Android build properties safe to collect for firmware matching
@@ -1139,7 +1145,38 @@ def analyze_l1c2(data: bytes, base: int = 0x73018000) -> dict[str, Any]:
         else:
             res["warnings"].append(f"Word at 0x{base + bl_off:08x} (0x{w_cur:08x}) is neither Thumb-2 BL nor NOP")
     else:
-        res["warnings"].append(f"Could not uniquely locate dsp_ipc_bl (hits={len(dsp_hits)})")
+        # N3 (fw 0900) layout of the same DSP decode-request tail:
+        #   mov r0, r4 ; bl <send veneer> ; add sp, #imm ; pop.w {r4-r11, pc}
+        # The bl may not be word aligned, so the patch is one aligned word: either nop;nop over an aligned bl,
+        # or "b.n +2" over the mov (skipping the bl) when the mov starts the word. Never two writes.
+        n3_pat = re.compile(rb"\x20\x46[\x00-\xff][\xf0-\xf7][\x00-\xff][\xd0-\xff][\x10-\x1f]\xb0\xbd\xe8\xf0\x8f", re.S)
+        n3_hits = [m.start() for m in n3_pat.finditer(data)]
+        n3_hits_patched = [m.start() for m in re.finditer(rb"\x01\xe0[\x00-\xff][\xf0-\xf7][\x00-\xff][\xd0-\xff]"
+                                                           rb"[\x10-\x1f]\xb0\xbd\xe8\xf0\x8f", data, re.S)]
+        hits = n3_hits or n3_hits_patched
+        if len(hits) == 1 and (hits[0] & 3) == 0:
+            off = hits[0]
+            w_cur = u32_at(data, off)
+            w_patched = (w_cur & 0xFFFF0000) | 0xE001
+            offsets["dsp_ipc_bl"] = base + off + 2
+            patches["dsp_ipc_bl"] = {
+                "addr": f"0x{base + off:08x}",
+                "orig_word": f"0x{(w_cur & 0xFFFF0000) | 0x4620:08x}",
+                "patch_word": f"0x{w_patched:08x}",
+                "already_patched": (w_cur & 0xFFFF) == 0xE001,
+            }
+        elif len(hits) == 1:
+            off = hits[0] + 2  # the bl itself is word aligned: nop;nop in one write
+            w_cur = u32_at(data, off)
+            offsets["dsp_ipc_bl"] = base + off
+            patches["dsp_ipc_bl"] = {
+                "addr": f"0x{base + off:08x}",
+                "orig_word": f"0x{w_cur:08x}",
+                "patch_word": "0xbf00bf00",
+                "already_patched": w_cur == 0xBF00BF00,
+            }
+        else:
+            res["warnings"].append(f"Could not uniquely locate dsp_ipc_bl (hits={len(dsp_hits)}, n3 hits={len(hits)})")
 
     res["offsets"] = offsets
     res["patches"] = patches

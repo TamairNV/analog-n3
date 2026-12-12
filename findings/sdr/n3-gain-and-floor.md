@@ -1,0 +1,33 @@
+# N3 (fw 0900) range: fixed noise floor and an RF gain control that does nothing
+
+Status 2026-12-12: measured from existing captures (`logs/rf/*`, analysed with `tools/iq_floor.py`).
+The next live step is `tools/device/adc_tap.sh` (raw ADC tap against the post-filter tap).
+
+## Findings
+
+1. **The noise floor is fixed.** With no VTX the post-filter tap (cfg `0x00103100`, 30.72 MSPS) reads about
+   1.6 counts RMS per antenna, whatever the RFIC CH1 settings (r25 `0x02..0x3f`, r21, bank B, enables).
+2. **The CH1 gain register does not change the signal either.** Whoop at 1 m on R1, r25 swept
+   `0x00..0x3f` (each write read back correctly): ANT3 stays at 8..20 counts RMS with no trend (the scatter is
+   the whoop, not the setting). The G3 gain table (`g_g3_gain_r25`, "~44 dB span") does not apply to the N3:
+   AUTO gain climbs to idx 13 because nothing changes, and each step only costs a stutter.
+3. **Signal above the floor sets the range.** R5 (5806 MHz, in DJI's band), ANT2, 1 m: 113 counts =
+   37 dB above the floor; R1 (5658 MHz) ANT3: about 19..23 dB. An FM picture needs about 12 dB, so R5 leaves
+   about 25 dB of margin, about 18x the distance: roughly 18 m, which matches the observed loss of picture at
+   about 15 m. A normal analog receiver has 55 dB or more at 1 m.
+4. **The in-band / out-of-band PSD ratio is not an SNR measure with a signal on air**: it stays at about
+   24 dB from 10 to 113 counts, because the out-of-band level rises with the signal.
+
+## What it means
+
+Because the floor does not move with any front-end setting, it is set after the gain stages (ADC noise or
+the digital chain), and the working gain ahead of it is too low. Finding the gain that actually acts on the
+N3's ANT2/ANT3 path (another register page, the CH0 chip, an external LNA, or a digital scale in RXDFE)
+could add up to about 20 dB, roughly 10x the range, before antenna noise becomes the limit.
+
+## Next live test
+
+`adc_tap.sh on` with the whoop at 1 m, then `adc_tap.sh off` with it off. Compare with
+`python tools/iq_floor.py --fs 61.44e6 logs/rf/adc/*_raw*.iq` and the 30.72 MSPS `*_post*.iq`:
+- raw ADC also near its floor: the analog gain is too low, so look for the real gain stage;
+- raw ADC well above its floor: the digital chain loses it, so look at the RXDFE register dumps.

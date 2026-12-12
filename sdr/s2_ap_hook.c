@@ -433,7 +433,10 @@ static int is_valid_n3_5g_nf(uint32_t nf)
     return 0;
 }
 
-#ifdef TARGET_G3_1400
+/* N3 port (fw 01.00.0900): the gain block below is built for both targets. Verified live on N3: same RFIC
+ * SPI controllers and register map (CH1 r21=0x7c), DJI 5.8 GHz gain LUT at the same 0x73002e34. CH0 reads
+ * all-zero on N3 (unused), so N3 drives CH1 only; the G3-only DTCM shadow words are not written on N3. */
+#if 1
 /* G3 (01.00.1400) Hardware RFIC RX Gain Control (strictly RX-only, Bank 0 regs 0x21/0x25/0x29/0x2d).
  * Dual RFIC chips: CH0 @ 0x52008800 (RX0/RX1), CH1 @ 0x52009000 (ANT2/ANT3).
  * Also updates the 54 pre-compiled L1C DTCM SPI sequencer templates (0x7125d000..0x7126c800)
@@ -535,6 +538,9 @@ static void g3_rfic_apply_live_spi(uint32_t r21, uint32_t r25, uint32_t rfic_mas
     uint32_t r21_lo = r21 & 0xfeu;
     uint32_t r21_hi = r21_lo | 1u;
     uint32_t mask = (rfic_mask == 0u) ? 3u : (rfic_mask & 3u);
+#ifndef TARGET_G3_1400
+    mask &= 2u; /* N3: only CH1 (ANT2/ANT3) is live; never touch the unused CH0 */
+#endif
     for (uint32_t ch = 0u; ch < 2u; ch++) {
         if ((mask & (1u << ch)) == 0u) continue;
         g3_rfic_spi_write(ch, 0x7cu, 0x00u);
@@ -595,7 +601,8 @@ static uint32_t g3_set_rx_gain(uint32_t arg, uint32_t rfic_mask, uint32_t out_re
             REG32(g_rfic_lut_addr + i * 4u) = restore ? g_rfic_lut_orig[i] : r25;
         }
     }
-    /* Also update L1C DTCM live current-gain shadow words if valid */
+    /* Also update L1C DTCM live current-gain shadow words if valid (G3 addresses only) */
+#ifdef TARGET_G3_1400
     if (!restore) {
         uint32_t cur0 = REG32(0x7126c17cu);
         uint32_t cur1 = REG32(0x7126c180u);
@@ -607,6 +614,7 @@ static uint32_t g3_set_rx_gain(uint32_t arg, uint32_t rfic_mask, uint32_t out_re
         REG32(0x7126c17cu) = 0x15u;
         REG32(0x7126c180u) = 0x16u;
     }
+#endif
 
     uint32_t r21_lo = r21 & 0xfeu;
     uint32_t r21_hi = r21_lo | 1u;
@@ -762,6 +770,7 @@ static void restore_digital_stock(void)
     REG32(G3_SCAN_SLOT0_B)  = 0x00040a00u;
     REG32(G3_SCAN_SLOT1_B)  = 0x00050856u;
 #else
+    g3_set_rx_gain_restore(); /* N3 port: restore DJI's gain LUT before handing back to digital */
     set_bw_code(5u);
     REG32(L1C_SCAN_SLOT0) = 0x0a000200u;
     REG32(L1C_SCAN_SLOT1) = 0x00010856u;
@@ -1874,6 +1883,21 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     total_out_bytes &= ~31u;
     if (total_out_bytes < 1024u) total_out_bytes = 1024u;
 
+    /* Inline RX gain (daemon set-inlinegain 1): a2 = 0x40000000 | gain idx (0..13). Applied here, at the
+     * epoch start, so a gain step costs no extra USB command between epochs (that round trip waited for
+     * the TX ring to drain and overran the 10 ms DMA ring: a burst of holes and a ~1 s stutter). */
+    if (bw_code & 0x40000000u) {
+        uint32_t gres[4];
+        (void)g3_set_rx_gain(bw_code & 0xffu, 0u, gres);
+#ifdef TARGET_G3_1400
+        g_warm_mean_abs  = 0u;  /* same as CMD_SET_RX_GAIN on G3 */
+        g_cp_need_reseed = 1u;
+#endif
+        /* N3: no reseed. The live DC (~128 samples) and envelope trackers follow the new level, and the
+         * per-epoch envelope refresh below updates the status word the host AGC reads. */
+        bw_code = 0u;
+    }
+
 #ifdef TARGET_G3_1400
     if (bw_code == 4u || bw_code == 5u) (void)set_bw_code(bw_code);
     if (wait_win) {
@@ -2043,6 +2067,28 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 live_mean_abs = init_mean_abs;
             }
         }
+#ifndef TARGET_G3_1400
+        /* N3 port: without the G3 CP offload nothing refreshes live_mean_abs, so the host AGC kept acting on
+         * the stream's first seed forever (stuck at max gain). Re-measure the envelope of the newest 256
+         * samples each warm epoch. Scratch DC outputs keep the FM DC tracking untouched; the value only
+         * feeds the status word the host AGC reads. */
+        if (warm_ok && dc_seeded) {
+            uint32_t wr_now = REG32(base + 0x5cu);
+            if (wr_now >= ring_base + seed_bytes && wr_now < ring_base + ring_len) {
+                uint32_t off = ((wr_now - ring_base) - seed_bytes) & ~31u;
+                const uint32_t *ps = (const uint32_t *)(uintptr_t)(ring_base + off);
+                int32_t sdi, sdq;
+                dcache_invalidate_range(ring_base + off, seed_bytes);
+                uint32_t ws = (dual_mrc && dup2) ? 4u : 2u;
+                uint32_t ma = fm_seed_dc_env(ps, ws, &sdi, &sdq);
+                if (dual_mrc) {
+                    uint32_t mb = fm_seed_dc_env(ps + (dup2 ? 3u : 1u), ws, &sdi, &sdq);
+                    if (mb > ma) ma = mb;
+                }
+                if (ma != 0u) init_mean_abs = ma;
+            }
+        }
+#endif
         /* 0.25 ms of DMA at 15.36 MSPS = 3840 samples x (8 or 16 B) */
         uint32_t lag_q = start_lag_b / (dup2 ? 61440u : 30720u);
         if (lag_q > 63u) lag_q = 63u;
@@ -3091,12 +3137,14 @@ static void odji_sdr_task(void *arg)
             break;
         }
         case CMD_SET_RX_GAIN: {
-#ifdef TARGET_G3_1400
+#if 1 /* N3 port: real gain control on both targets (see gain block) */
             uint32_t res[4];
             res[0] = 0u; res[1] = 0u; res[2] = 0u; res[3] = 0u;
             uint32_t st = g3_set_rx_gain(req->a0, req->a1, res);
             g_warm_mean_abs = 0u; /* warm DC/envelope are for the old gain: reseed next epoch */
-            g_cp_need_reseed = 1u;
+#ifdef TARGET_G3_1400
+            g_cp_need_reseed = 1u; /* CP offload exists on G3 only */
+#endif
             send_rsp(opened, CMD_SET_RX_GAIN, st, res, sizeof(res));
 #else
             uint32_t res[4];

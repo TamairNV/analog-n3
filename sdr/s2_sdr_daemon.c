@@ -1595,6 +1595,8 @@ static volatile s32 g_rf_gain_mode = 0;  /* 0=AUTO, 1=LOW, 2=MED, 3=HIGH, 4=MAX,
 static volatile s32 g_rf_gain_idx  = 12; /* 0..13 (12 = stock 0 dB: r21=0x7c, r25=0x16) */
 static u32          g_agc_hi_streak  = 0u;
 static u32          g_agc_low_streak = 0u;
+static volatile u32 g_inline_gain    = 1u;  /* see request_rf_gain_idx */
+static s32          g_gain_pending   = -1;  /* inline gain step for the next stream request */
 
 static void apply_rf_gain_idx(int fd, s32 idx)
 {
@@ -1606,6 +1608,7 @@ static void apply_rf_gain_idx(int fd, s32 idx)
         if (s2_cmd(fd, CMD_SET_RX_GAIN, (u32)idx, 0u, 0u, 0u,
                    &rsp, res, sizeof(res), 1000) == 0) {
             g_rf_gain_idx = idx;
+            g_gain_pending = -1;   /* a synchronous apply supersedes a queued inline step */
             char lbuf[128], *lp = lbuf;
             lp = buf_str(lp, "[sdr] HW RFIC gain -> idx="); lp = buf_u64(lp, (u64)idx);
             lp = buf_str(lp, " r21=0x"); lp = buf_hex16(lp, res[0]);
@@ -1617,6 +1620,26 @@ static void apply_rf_gain_idx(int fd, s32 idx)
         }
     }
 }
+/* Inline gain (analog.cmd set-inlinegain 0|1, default 1; needs the matching hook). While streaming, a gain
+ * step rides on the next CMD_IQ_FIELD_FM request (a2 = 0x40000000 | idx) instead of a separate
+ * CMD_SET_RX_GAIN between epochs, which made the hook drain its TX ring and overran the 10 ms DMA ring
+ * (a burst of holes and up to ~1 s of stutter per step). */
+static void request_rf_gain_idx(int fd, s32 idx, int streaming)
+{
+    if (idx < 0) idx = 0;
+    if (idx > 13) idx = 13;
+    if (!(streaming && g_inline_gain)) {
+        apply_rf_gain_idx(fd, idx);
+        return;
+    }
+    g_gain_pending = idx;
+    g_rf_gain_idx  = idx;   /* the AGC streak logic acts on the requested step */
+    char lbuf[64], *lp = lbuf;
+    lp = buf_str(lp, "[sdr] HW RFIC gain -> idx="); lp = buf_u64(lp, (u64)idx);
+    lp = buf_str(lp, " (inline)\n");
+    sys_write(1, lbuf, (size_t)(lp - lbuf));
+}
+
 static int g_pol_locked    = 0;
 static u64 g_last_good_us  = 0;
 static s32 g_ant_scores[4] = { -1000, -1000, -1000, -1000 };
@@ -3728,7 +3751,7 @@ int c_main(int argc, char **argv)
                                 } else {
                                     g_rf_gain_mode = 100 + gidx;
                                     /* Menu Apply re-sends this: an unchanged gain must not reseed DC/envelope. */
-                                    if (g_rf_gain_idx != gidx) apply_rf_gain_idx(fd, gidx);
+                                    if (g_rf_gain_idx != gidx) request_rf_gain_idx(fd, gidx, cur_mode == 1 && fd >= 0);
                                 }
                             }
                         } else if (starts_with(line, "set-finetune ")) {
@@ -3839,6 +3862,8 @@ int c_main(int argc, char **argv)
                             const char *sv = line + 10;
                             s32 sn = starts_with(sv, "full") ? 0 : (starts_with(sv, "native") ? 1 : (parse_dec(sv) ? 1 : 0));
                             __atomic_store_n(&g_scale_native, sn, __ATOMIC_RELAXED);
+                        } else if (starts_with(line, "set-inlinegain ")) {
+                            g_inline_gain = (parse_dec(line + 15) != 0) ? 1u : 0u;   /* A/B the gain-step stutter fix */
                         } else if (starts_with(line, "set-gapfill ")) {
                             g_gapfill = (parse_dec(line + 12) != 0) ? 1u : 0u;   /* next stream request */
                         } else if (starts_with(line, "set-dcfit ")) {
@@ -4128,9 +4153,11 @@ int c_main(int argc, char **argv)
 
                 u64 t_u0 = now_us();
                 if (g_fail_stream) { g_fail_stream--; spec_fail = 1; STREAM_FAIL(9u, 0); }
+                const u32 gain_a2 = (g_gain_pending >= 0) ? (0x40000000u | (u32)g_gain_pending) : 0u;
                 if (!spec_fail &&
-                    s2_cmd_stream_to_ring(fd, CMD_IQ_FIELD_FM, epoch_bytes, asel, 0u, fm_flags,
+                    s2_cmd_stream_to_ring(fd, CMD_IQ_FIELD_FM, epoch_bytes, asel, gain_a2, fm_flags,
                                           &rsp, 3000) == 0) {
+                    if (gain_a2 && g_gain_pending == (s32)(gain_a2 & 0xffu)) g_gain_pending = -1;
                     dead_streak = 0u;
                     u64 usb_dt_ms = (now_us() - t_u0) / 1000ULL;
                     __atomic_store_n(&g_bb_usb_ms, (u32)usb_dt_ms, __ATOMIC_RELAXED);
@@ -4179,18 +4206,18 @@ int c_main(int argc, char **argv)
                         if (cur_pk_iq >= 950u && g_rf_gain_idx >= 7) {
                             g_agc_hi_streak = 0u;
                             g_agc_low_streak = 0u;
-                            apply_rf_gain_idx(fd, g_rf_gain_idx - 2);
+                            request_rf_gain_idx(fd, g_rf_gain_idx - 2, 1);
                         } else if (cur_pk_iq >= dn_thr && g_rf_gain_idx > 0) {
                             g_agc_low_streak = 0u;
                             if (++g_agc_hi_streak >= 2u) {
                                 g_agc_hi_streak = 0u;
-                                apply_rf_gain_idx(fd, g_rf_gain_idx - 1);
+                                request_rf_gain_idx(fd, g_rf_gain_idx - 1, 1);
                             }
                         } else if (cur_pk_iq < up_thr && g_rf_gain_idx < 13) {
                             g_agc_hi_streak = 0u;
                             if (++g_agc_low_streak >= up_cnt) {
                                 g_agc_low_streak = 0u;
-                                apply_rf_gain_idx(fd, g_rf_gain_idx + 1);
+                                request_rf_gain_idx(fd, g_rf_gain_idx + 1, 1);
                             }
                         } else {
                             g_agc_hi_streak = 0u;

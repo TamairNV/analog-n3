@@ -9,7 +9,7 @@
 #   /system/bin/sh /data/local/tmp/odji/s2_rf_switch.sh revert
 #   /system/bin/sh /data/local/tmp/odji/s2_rf_switch.sh status
 #
-# Writes live popup progress to /tmp/odji-rf-popup.txt (STATE|PCT|LINE1|LINE2)
+# Writes live popup progress to $ODJI_T/rfpu (STATE|PCT|LINE1|LINE2)
 # which mod_sdr_view.so renders as a centered modal overlay inside dji_glasses.
 #
 # STRICTLY RECEIVE ONLY. 100% volatile RAM only — cancelling out or rebooting
@@ -27,10 +27,13 @@ if [ -x "$VENDOR_ODJI/s2_usb3_ctl" ]; then
 else
     USB3_CTL="/data/local/tmp/s2_usb3_ctl"
 fi
-POPUP_FILE="/tmp/odji-rf-popup.txt"
-POPUP_TMP="/tmp/odji-rf-popup.tmp"
-UART_LOG="/tmp/odji-lk-uart.log"
-LOCK_DIR="/tmp/odji-rf-switch.lock"
+# N3 0900: su:s0 is denied all access to tmpfs /tmp, so shared state lives in ODJI_T on /data.
+ODJI_T="/data/local/tmp/o"
+mkdir -p "$ODJI_T" 2>/dev/null && chmod 777 "$ODJI_T" 2>/dev/null || true
+POPUP_FILE="$ODJI_T/rfpu"
+POPUP_TMP="$ODJI_T/rfpu.tmp"
+UART_LOG="$ODJI_T/lk-uart.log"
+LOCK_DIR="$ODJI_T/rf-switch.lock"
 LOG_FILE="$ODJI_DIR/rf-switch.log"
 
 UART_PID=""
@@ -162,7 +165,7 @@ lk_sync_prompt() {
 }
 
 do_hw_revert() {
-    rm -f /tmp/odji-sdr-canvas.bin /tmp/odji-sdr-canvas.tmp 2>/dev/null || true
+    rm -f "$ODJI_T/canvas" "$ODJI_T/canvas.tmp" 2>/dev/null || true
     setprop dji.sdrs_agent_service 0 2>/dev/null || true
     usleep 400000 2>/dev/null || sleep 1
     pulse_gpio0_reset || true
@@ -194,7 +197,7 @@ cmd_revert() {
     acquire_lock || return 1
     log_msg "=== REVERT to stock DJI O4 digital RF ==="
     popup_set "REVERT" "20" "REVERTING TO STOCK DIGITAL RF..." "STOPPING ANALOG RECEIVER"
-    rm -f /tmp/odji-sdr-canvas.bin /tmp/odji-sdr-canvas.tmp 2>/dev/null || true
+    rm -f "$ODJI_T/canvas" "$ODJI_T/canvas.tmp" 2>/dev/null || true
     setprop dji.sdrs_agent_service 0 2>/dev/null || true
     usleep 400000 2>/dev/null || sleep 1
 
@@ -451,6 +454,31 @@ cmd_setup() {
             lk_send_cmd "mw 0x7104b058 0x000008ec" 60000 >/dev/null
             lk_send_cmd "mw 0x7104b064 0x00000064" 60000 >/dev/null
             lk_send_cmd "mw 0x7104b068 0x000001f4" 60000 >/dev/null
+            # N3 0900 L1C2 search-hold (derived from a live L1C2 dump, see re/n3_0900). The analog search
+            # state machine (TBB @ 0x73029c00, case 2 @ 0x73029d70) writes #0xbb (close RX window) whenever
+            # its (([r4+4]/10) % 48) >> 4 phase changes, giving the ~507 ms dead phase. Turning
+            # "beq 0x73029e34" at 0x73029db0 into "b 0x73029e54" always takes the keep-open path.
+            # Written only if the exact stock word is present; RAM only, undone by a radio reset.
+            pre_hold="$(lk_send_cmd "dw 0x73029db0 1" 200000)"
+            if printf '%s' "$pre_hold" | grep -qi "7320d040"; then
+                lk_send_cmd "mw 0x73029db0 0x7320e050" 60000 >/dev/null
+                log_msg "N3 L1C2 search-hold applied (0x73029db0: beq -> b 0x73029e54)"
+            else
+                log_msg "N3 L1C2 search-hold skipped: unexpected word at 0x73029db0 ($pre_hold)"
+            fi
+            # N3 0900 twin of the G3 dsp_ipc_bl nop (6 ms RX seize suppression). The DSP decode-request
+            # builder (0x730528ba) ends "mov r0,r4; bl <send to DSP>; add sp; pop". The bl is not word
+            # aligned, so one aligned word is changed: mov r0,r4 -> b.n 0x73052e22 (skips the send).
+            # EXPERIMENTAL: only when the flag file exists, until tools/seize_ab.py has proven it live.
+            if [ -f "$ODJI_DIR/n3_seize_fix" ]; then
+                pre_seize="$(lk_send_cmd "dw 0x73052e1c 1" 200000)"
+                if printf '%s' "$pre_seize" | grep -qi "f0084620"; then
+                    lk_send_cmd "mw 0x73052e1c 0xf008e001" 60000 >/dev/null
+                    log_msg "N3 L1C2 DSP decode-request send suppressed (0x73052e1c, 6 ms seize fix)"
+                else
+                    log_msg "N3 seize fix skipped: unexpected word at 0x73052e1c ($pre_seize)"
+                fi
+            fi
         fi
         log_msg "L1C Band 4 expanded to 5470.5-5969.5 MHz"
     else
