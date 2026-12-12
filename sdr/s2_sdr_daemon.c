@@ -3157,6 +3157,20 @@ static void demod_worker_main(void)
         step_need = need;
         if (need) {
             const u64 wr = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
+            if (need > wr + (u64)g_cv_fs / 4u) {
+                /* the decoder asks for samples > 250 ms ahead (normal: <= ~50 ms): its grid jumped on noise.
+                 * Waiting froze the picture for 90 s (2026-12-12): re-acquire instead. */
+                char db[96], *dp = db;
+                dp = buf_str(dp, "[desync] decoder wanted samples ");
+                dp = buf_u64(dp, (need - wr) * 1000ULL / g_cv_fs);
+                dp = buf_str(dp, " ms ahead, re-acquiring\n");
+                *dp = 0;
+                out_str(db);
+                cvbs_reset(g_cv);
+                field_rows = 0;
+                g_stage_open = 0;
+                continue;
+            }
             if (wr < need) {
                 const u64 tw = now_us();
                 u64 dl = tw + (need - wr) * 1000000ULL / g_cv_fs + FIELD_LATE_US;
