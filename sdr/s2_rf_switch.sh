@@ -466,19 +466,9 @@ cmd_setup() {
             else
                 log_msg "N3 L1C2 search-hold skipped: unexpected word at 0x73029db0 ($pre_hold)"
             fi
-            # N3 0900 twin of the G3 dsp_ipc_bl nop (6 ms RX seize suppression). The DSP decode-request
-            # builder (0x730528ba) ends "mov r0,r4; bl <send to DSP>; add sp; pop". The bl is not word
-            # aligned, so one aligned word is changed: mov r0,r4 -> b.n 0x73052e22 (skips the send).
-            # EXPERIMENTAL: only when the flag file exists, until tools/seize_ab.py has proven it live.
-            if [ -f "$ODJI_DIR/n3_seize_fix" ]; then
-                pre_seize="$(lk_send_cmd "dw 0x73052e1c 1" 200000)"
-                if printf '%s' "$pre_seize" | grep -qi "f0084620"; then
-                    lk_send_cmd "mw 0x73052e1c 0xf008e001" 60000 >/dev/null
-                    log_msg "N3 L1C2 DSP decode-request send suppressed (0x73052e1c, 6 ms seize fix)"
-                else
-                    log_msg "N3 seize fix skipped: unexpected word at 0x73052e1c ($pre_seize)"
-                fi
-            fi
+            # N3 0900 6 ms seize fix (0x73052e1c f0084620 -> f008e001) is NOT applied here: in place before the
+            # first tune it parks the stock search and the tune never locks (status 0xe0000003). s2_sdr_daemon
+            # applies it after a locked tune (seize_apply) when $ODJI_DIR/n3_seize_fix exists.
         fi
         log_msg "L1C Band 4 expanded to 5470.5-5969.5 MHz"
     else

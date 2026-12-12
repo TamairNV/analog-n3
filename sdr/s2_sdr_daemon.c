@@ -1595,6 +1595,8 @@ static volatile s32 g_rf_gain_mode = 0;  /* 0=AUTO, 1=LOW, 2=MED, 3=HIGH, 4=MAX,
 static volatile s32 g_rf_gain_idx  = 12; /* 0..13 (12 = stock 0 dB: r21=0x7c, r25=0x16) */
 static u32          g_agc_hi_streak  = 0u;
 static u32          g_agc_low_streak = 0u;
+static int g_seize_on = 0;   /* N3 seize fix word is live on the radio (see seize_apply) */
+static int g_n3_0900  = 0;   /* seize word seen (stock or patched): N3 0900 L1C2, no AUTO gain steps */
 static volatile u32 g_inline_gain    = 1u;  /* see request_rf_gain_idx */
 static s32          g_gain_pending   = -1;  /* inline gain step for the next stream request */
 
@@ -2004,6 +2006,7 @@ static int ensure_analog_rf(int *fdp)
     sys_unlink(PATH_ANALOG_ON);
     out_str("s2_sdr_daemon: running on-device volatile Analog RF setup...\n");
     int rc = run_rf_switch("setup");
+    g_seize_on = 0; /* fresh radio images: the seize word is stock again */
     if (rc != 0) {
         err_str("s2_sdr_daemon: volatile Analog RF setup failed\n");
         g_rf_hooked = 0;
@@ -2029,6 +2032,7 @@ static void revert_to_stock_digital(int *fdp)
     out_str("s2_sdr_daemon: reverting Sparrow2 to stock DJI O4 digital RF...\n");
     run_rf_switch("revert");
     g_rf_hooked = 0;
+    g_seize_on = 0;
 }
 
 static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
@@ -2495,6 +2499,61 @@ static void bb_resume_worker(void)
     u32 ws = __atomic_load_n(&g_bb_wake_seq, __ATOMIC_RELAXED) + 1u;
     __atomic_store_n(&g_bb_wake_seq, ws, __ATOMIC_RELEASE);
     futex_wake(&g_bb_wake_seq, 1u);
+}
+
+/* N3 (fw 01.00.0900) 6 ms seize fix, owned by the daemon (s2_rf_switch.sh no longer applies it). One aligned
+ * L1C2 word skips the DSP decode-request send (findings/sdr/n3-seize-dsp-send.md). It must go in only after
+ * a tune has locked: while it is in place the stock search state machine never completes another tune, and
+ * writing the stock word back does not revive it, so any retune first needs a radio reset (seize_reload).
+ * Opt-in: ODJI_DIR/n3_seize_fix. The live word also identifies N3 0900, which disables AUTO gain steps
+ * (CH1 r25 has no effect on N3 and every step costs holes and resyncs). */
+#define SEIZE_ADDR  0x73052e1cu
+#define SEIZE_STOCK 0xf0084620u
+#define SEIZE_PATCH 0xf008e001u
+
+/**
+ * Applies the seize fix after a locked tune, if the opt-in file exists.
+ * @param fd   live Sparrow2 bulk fd
+ * @param cur  current NF reported by CMD_TUNE_5G (tres[0])
+ * @param nf   NF that was requested
+ */
+static void seize_apply(int fd, u32 cur, u32 nf)
+{
+    struct odji_rsp rsp;
+    u32 w = 0u, rb = 0u;
+    if (fd < 0 || g_seize_on) return;
+    if (s2_cmd(fd, CMD_R32, SEIZE_ADDR, 1u, 0, 0, &rsp, &w, 4u, 1000) != 0 || rsp.len < 4u) return;
+    if (w == SEIZE_STOCK || w == SEIZE_PATCH) g_n3_0900 = 1;
+    if (w == SEIZE_PATCH) { g_seize_on = 1; return; }
+    if (w != SEIZE_STOCK || cur != nf) return;
+    s64 ffd = sys_open(ODJI_DIR "/n3_seize_fix", O_RDONLY, 0);
+    if (ffd < 0) return;
+    sys_close((int)ffd);
+    if (s2_cmd(fd, CMD_W32, SEIZE_ADDR, SEIZE_PATCH, 0, 0, &rsp, &rb, 4u, 2000) == 0 && rb == SEIZE_PATCH) {
+        g_seize_on = 1;
+        out_str("[seize] N3 DSP decode-request send suppressed (0x73052e1c)\n");
+    } else {
+        out_str("[seize] write failed, left stock\n");
+    }
+}
+
+/**
+ * Resets the radio to stock so the next tune works again: closes the link and reverts. The caller (fresh
+ * set-mode path or the fd < 0 recovery loop) then runs the setup and tunes.
+ * @param fdp  Sparrow2 bulk fd, set to -1
+ */
+static void seize_reload(int *fdp)
+{
+    if (!g_seize_on) return;
+    out_str("[seize] retune needs a radio reset (stock search is parked)\n");
+    if (__atomic_load_n(&g_bb_active, __ATOMIC_RELAXED)) bb_pause_worker();
+    if (*fdp >= 0) {
+        close_sparrow2_bulk10(*fdp);
+        *fdp = -1;
+    }
+    run_rf_switch("revert");
+    g_rf_hooked = 0;
+    g_seize_on = 0;
 }
 
 /* Stream exact `total` bytes directly from USB 3.0 Bulk IN into g_bb_ring as EVERY 2048 B
@@ -3554,6 +3613,15 @@ int c_main(int argc, char **argv)
                             /* Untunable channel (mhz_to_nf == 0): keep the previous one */
                             if (!g_nf_override && !mhz_to_nf(cur_freq)) { cur_band = old_band; cur_ch = old_ch; cur_freq = old_freq; }
                             PUBLISH_TUNED_CH();  /* status/menu reflect the requested channel even during recovery */
+                            if (g_seize_on && cur_mode == 1 && fd >= 0) {
+                                /* The seize fix parks the stock search: a new channel needs a radio reset. */
+                                u32 want = g_nf_override ? g_nf_override : mhz_to_nf(cur_freq);
+                                if (want && !g_nf_override && g_finetune_nf != 0) {
+                                    u32 fw = (u32)((s32)want + g_finetune_nf);
+                                    if (fw >= 0x08ecu && fw <= 0x0adfu) want = fw;
+                                }
+                                if (want != last_tuned_nf) seize_reload(&fd);
+                            }
                             int was_analog = (cur_mode == 1);
                             int fresh = !was_analog || fd < 0; /* radio not yet set up for this mode */
                             /* Already analog with a live fd (menu Apply): skip the probe, its 100 ms drain
@@ -3590,6 +3658,13 @@ int c_main(int argc, char **argv)
                                             /* Force clean bw=5->4 RXDFE DMA clock transition -> locks 0x0c in dup=0! */
                                             set_bw4_clean(fd);
                                             trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                            /* N3: the first tune after a setup often leaves CUR_NF at 0x0a00;
+                                             * a bw 5 -> 4 cycle and another tune usually locks it. */
+                                            for (u32 tt = 0u; trc == 0 && tres[0] != nf && tt < 3u; tt++) {
+                                                set_bw4_clean(fd);
+                                                trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                            }
+                                            if (tres[0] != nf) out_str("s2_sdr_daemon: tune did not lock after setup\n");
                                             dup_streak = 0u;
                                             dup_fix_tries = 0u;
                                             dead_streak = 0u;
@@ -3599,6 +3674,7 @@ int c_main(int argc, char **argv)
                                             }
                                         }
                                         last_tuned_nf = nf;
+                                        if (trc == 0) seize_apply(fd, tres[0], nf);
                                         if (trc != 0) {
                                             /* Not sent (s2_cmd first reads a queued epoch; that read
                                              * failed): the link state is unknown. Recovery re-opens
@@ -3655,6 +3731,7 @@ int c_main(int argc, char **argv)
                             }
                             write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
                         } else if (starts_with(line, "search ")) {
+                            seize_reload(&fd); /* a band scan retunes: needs the stock search back */
                             if (ensure_analog_rf(&fd) == 0) {
                                 pipe_drain();
                                 if (g_rf_gain_mode == 0 && g_rf_gain_idx != 12) {
@@ -3707,6 +3784,7 @@ int c_main(int argc, char **argv)
                                     set_bw4_clean(fd);
                                     s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
                                     last_tuned_nf = nf;
+                                    seize_apply(fd, tres[0], nf);
                                     dup_streak = 0u;
                                     dup_fix_tries = 0u;
                                     g_dual_fallback = g_dual_crashed;
@@ -3762,7 +3840,12 @@ int c_main(int argc, char **argv)
                             if (cur_mode == 1 && fd >= 0 && !g_nf_override) {
                                 u32 nf = mhz_to_nf(cur_freq);
                                 u32 fnf = (u32)((s32)nf + g_finetune_nf);
-                                if (fnf >= 0x08ecu && fnf <= 0x0adfu && fnf != last_tuned_nf) {
+                                if (fnf >= 0x08ecu && fnf <= 0x0adfu && fnf != last_tuned_nf && g_seize_on) {
+                                    /* Seize fix parks the stock search: reset; recovery tunes fnf. */
+                                    last_tuned_nf = fnf;
+                                    pipe_pending_reset = 1;
+                                    seize_reload(&fd);
+                                } else if (fnf >= 0x08ecu && fnf <= 0x0adfu && fnf != last_tuned_nf) {
                                     u32 tres[2] = {0};
                                     int trc = s2_cmd(fd, CMD_TUNE_5G, fnf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
                                     last_tuned_nf = fnf;
@@ -3851,7 +3934,12 @@ int c_main(int argc, char **argv)
                             }
                         } else if (starts_with(line, "set-nf ")) {
                             g_nf_override = parse_hex(line + 7);
-                            if (cur_mode == 1 && fd >= 0 && g_nf_override) {
+                            if (cur_mode == 1 && fd >= 0 && g_nf_override && g_seize_on &&
+                                g_nf_override != last_tuned_nf) {
+                                last_tuned_nf = g_nf_override; /* recovery after the reset tunes it */
+                                g_cv_inited = 0;
+                                seize_reload(&fd);
+                            } else if (cur_mode == 1 && fd >= 0 && g_nf_override) {
                                 u32 tres[2] = {0};
                                 s2_cmd(fd, CMD_TUNE_5G, g_nf_override, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
                                 g_cv_inited = 0;
@@ -4198,7 +4286,7 @@ int c_main(int argc, char **argv)
 
                     /* LNA-aware Closed-loop Hardware RFIC AGC (now unlocks idx=13 +4.9 dB boost for long range!):
                      * epoch is 4 fields (~82 ms PAL / ~68 ms NTSC), so streaks are 2-5 epochs */
-                    if (g_rf_gain_mode == 0) {
+                    if (g_rf_gain_mode == 0 && !g_n3_0900) { /* N3 0900: no AUTO steps (see seize_apply) */
                         u32 up_thr = (g_rf_gain_idx == 12) ? 95u :
                                      ((g_rf_gain_idx == 4) ? 85u : ((g_rf_gain_idx < 4) ? 115u : 175u));
                         u32 up_cnt = (g_rf_gain_idx == 12) ? 4u : ((g_rf_gain_idx == 4) ? 5u : 3u);
@@ -4303,6 +4391,7 @@ int c_main(int argc, char **argv)
                      * first (what a manual digital -> analog switch does, which cleared it). */
                     run_rf_switch("revert");
                     ok_rec = (run_rf_switch("setup") == 0) && probe_hook_live(&fd);
+                    g_seize_on = 0;
                     if (ok_rec) recov_fast_tries = 0u;
                 } else {
                     out_str("s2_sdr_daemon: Sparrow2 hook lost — auto-recovering volatile Analog RF...\n");
@@ -4318,7 +4407,12 @@ int c_main(int argc, char **argv)
                         s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
                         set_bw4_clean(fd);
                         s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                        for (u32 tt = 0u; tres[0] != nf && tt < 3u; tt++) { /* see the fresh set-mode path */
+                            set_bw4_clean(fd);
+                            s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                        }
                         last_tuned_nf = nf;
+                        seize_apply(fd, tres[0], nf);
                     }
                     dup_streak = 0u;
                     dup_fix_tries = 0u; /* g_dual_fallback stays: recovery must not re-enter DUAL */
