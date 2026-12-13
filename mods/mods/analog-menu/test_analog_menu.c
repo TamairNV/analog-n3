@@ -470,17 +470,17 @@ int main(int argc, char **argv)
     am_settings_defaults(&s);
     CHECK(s.hide_cam_cal == 1 && s.sound_vol == 100 && s.sound_pack == 0 && s.night_stock_ui == 0,
           "default O4 cal auto-hide 15s + 100% vol");
-    CHECK(!strcmp(s.home_bg, "analg3n_topo.jpg") && !strcmp(s.idle_bg, "stock") && s.bg_rev == 1,
-          "default home wallpaper is analg3n_topo.jpg");
+    CHECK(!strcmp(s.home_bg, "brutal.jpg") && !strcmp(s.idle_bg, "stock") && s.bg_rev == 1,
+          "default home wallpaper is brutal.jpg");
     /* Verify true mixed-case 5x7 glyphs so AnalG3N never uppercases 'nal' on OLED */
     CHECK(memcmp(am_glyph('a'), am_glyph('A'), 7) != 0 &&
           memcmp(am_glyph('n'), am_glyph('N'), 7) != 0 &&
           memcmp(am_glyph('l'), am_glyph('L'), 7) != 0,
           "5x7 font renders true lowercase glyphs for AnalG3N");
-    /* Legacy pre-wallpaper conf migrates stock -> analg3n_topo.jpg, explicit bg_rev=1 stock stays stock */
+    /* Legacy pre-wallpaper conf migrates stock -> brutal.jpg, explicit bg_rev=1 stock stays stock */
     am_settings_parse("home_bg=stock\n", &s2);
-    CHECK(!strcmp(s2.home_bg, "analg3n_topo.jpg") && s2.bg_rev == 1,
-          "legacy pre-wallpaper conf migrates to analg3n_topo.jpg");
+    CHECK(!strcmp(s2.home_bg, "brutal.jpg") && s2.bg_rev == 1,
+          "legacy pre-wallpaper conf migrates to brutal.jpg");
     am_settings_parse("home_bg=stock\nbg_rev=1\n", &s2);
     CHECK(!strcmp(s2.home_bg, "stock") && s2.bg_rev == 1,
           "explicit stock selection preserved with bg_rev=1");
