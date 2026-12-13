@@ -335,7 +335,7 @@ static void install_wrap(void *ds)
 
 /* The single ODJI row cycles through the host action hub commands. The host
  * daemon (mods/host/menu_actions.py) executes each and consumes the file. */
-static const char *const MENU_CYCLE[] = {"analog", "open", "capture", "status", "close"};
+static const char *const MENU_CYCLE[] = {"open"};  /* N3: the row always opens the AnalG3N menu (Mode switches analog <-> DJI) */
 static int g_cycle;
 
 static const char *menu_next_cmd(int *idx)
