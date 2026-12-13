@@ -11,10 +11,16 @@ log "start ctx=$(cat /proc/self/attr/current 2>/dev/null)"
 [ "$(cat /sys/devices/platform/soc/soc:bootmode/bootmode 2>/dev/null)" = "1" ] && { log "charger mode, skip"; exit 0; }
 [ -f $S/DISABLED ] && { log "DISABLED, stay stock"; exit 0; }
 
-# Always start in DJI digital: no replayed analog command, mode 0, no stale overlay state.
+# Always start in DJI digital: no replayed analog command, mode 0, no stale overlay or popup state.
+# /data survives reboot, so a leftover analog popup/canvas/lock from the last session would otherwise make
+# the video mod redraw a frozen "setting up analog" popup and the input guard swallow every button on boot.
 : > $S/analog.cmd
 [ -f $S/analog.conf ] && sed -i 's/^mode=.*/mode=0/' $S/analog.conf
-rm -f $S/analog-on $S/overlay-on /data/local/tmp/o/analog-on /data/local/tmp/o/overlay-on 2>/dev/null
+rm -f $S/analog-on $S/overlay-on 2>/dev/null
+# N3 shared runtime lives in /data/local/tmp/o (the N3 rewrite of the G3 /tmp paths): popup, canvas, shm, lock.
+rm -f /data/local/tmp/o/analog-on /data/local/tmp/o/overlay-on /data/local/tmp/o/rfpu \
+      /data/local/tmp/o/canvas /data/local/tmp/o/canvas.tmp /data/local/tmp/o/shm 2>/dev/null
+rm -rf /data/local/tmp/o/rf-switch.lock 2>/dev/null
 
 # Wait for the stock UI so DJI finishes its own start-up first.
 n=0
