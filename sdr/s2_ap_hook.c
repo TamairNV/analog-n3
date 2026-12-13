@@ -1149,6 +1149,10 @@ static __attribute__((naked, noinline)) uint32_t m7_fm_32_asm(
 #undef M7_DUP0_12SAMP_LOOP
 #undef M7_DUP2_6SAMP_LOOP
 
+/** DUAL test switch (poked by the daemon's w32): 0 = 4-quadrant combining as before, 1 = selection only (the
+ *  stronger antenna per 250 us block), 2 = always A (ANT2), 3 = always B (ANT3). */
+volatile uint32_t g_mrc_force = 0u;
+
 static inline uint32_t mrc_combine_word(uint32_t wa, uint32_t wb, uint32_t mode)
 {
     uint32_t r;
@@ -1642,6 +1646,11 @@ static __attribute__((noinline)) int detect_dual_dup2(const uint32_t *p)
     return (b_nz >= 16u && (eq_e >= 20u || eq_o >= 20u)) ? 1 : 0;
 }
 
+static __attribute__((noinline)) void burst_pack_fm_i8_dc(
+    const uint32_t *src, void *dst, uint32_t n_units,
+    uint32_t io_state[5], int32_t *io_dc_i_q10, int32_t *io_dc_q_q10,
+    uint32_t *io_mean_abs, int decim2_bw);
+
 /* Dual-antenna MRC chunk packer: zero-tile single-pass for BOTH 7.68M B/W (decim2_bw=1, n_units=take>>2)
  * and 10.24M full color (decim2_bw=0, n_units=take/3, multiple of 4 -> exact 12-sample chunks!). */
 static __attribute__((noinline)) void burst_pack_fm_dual(
@@ -1708,7 +1717,15 @@ static __attribute__((noinline)) void burst_pack_fm_dual(
             re_ema = (re_ema * 7 + cre) >> 3;
             im_ema = (im_ema * 7 + cim) >> 3;
             uint32_t mode;
-            if (ea_ema >= (eb_ema << 1)) {
+            const uint32_t mf0 = g_mrc_force;
+            const uint32_t mf = (mf0 >= 7u) ? mf0 - 6u : mf0;   /* 7/8/9 = 1/2/3 with the smooth mean_abs AGC */
+            if (mf0 == 10u) {
+                mode = (ea_ema >= eb_ema) ? 0u : 1u;            /* 10: selection with smooth AGC (alias of 7) */
+            } else if (mf == 1u) {
+                mode = (ea_ema >= eb_ema) ? 0u : 1u;
+            } else if (mf == 2u || mf == 3u) {
+                mode = mf - 2u;
+            } else if (ea_ema >= (eb_ema << 1)) {
                 mode = 0u;
             } else if (eb_ema >= (ea_ema << 1)) {
                 mode = 1u;
@@ -1724,6 +1741,10 @@ static __attribute__((noinline)) void burst_pack_fm_dual(
             uint32_t agc_q10 = ((mode >= 2u) ? 6400u : 5632u) / rz;
             if (agc_q10 < 1u) agc_q10 = 1u;
             if (agc_q10 > 28672u) agc_q10 = 28672u;
+            if (mf0 >= 6u) {   /* the single-antenna path's AGC: 28672 / mean_abs (8-sample, EMA 7/8 per chunk) */
+                const uint32_t mz = (mode == 0u) ? a : ((mode == 1u) ? b : ((a + b) >> 1));
+                agc_q10 = fm_calc_agc_q10(mz);
+            }
             uint32_t dc_z    = mrc_combine_word(dca, dcb, mode);
             uint32_t pz_raw  = mrc_combine_word(prev_a, prev_b, mode);
             uint32_t prev_ph = fm_agc_phase1(pz_raw, dc_z, agc_q10);

@@ -2705,23 +2705,36 @@ static void n3_ch0_set_idx(int fd, int i)
     g_ch0_idx = i;
 }
 
-/** CH0 AGC, once per stream epoch with the epoch's I/Q peak: down 1 step after 2 epochs above pk_hi, down 3
- *  at once above 2 x pk_hi (overload), up 1 step after 4 epochs below pk_lo, never above g_ch0_top. */
+/** Steps of ~2 dB between pk and the AGC's aim (the middle of pk_lo..pk_hi), 0 if within 2 dB. */
+static int n3_ch0_steps(u32 pk)
+{
+    const u32 aim = (g_ch0_agc_pk_hi + g_ch0_agc_pk_lo) / 2u;
+    const s32 db = approx_20log10(aim) - approx_20log10(pk ? pk : 1u);
+    return (int)(db / 2);
+}
+
+/** CH0 AGC, once per stream epoch with the epoch's I/Q peak. In flight the peak swings ~40 dB in a fraction of
+ *  a second (antenna nulls, reflections), so both directions jump straight to the aim in one move: down at once
+ *  above pk_hi (overload), up after 2 epochs below pk_lo (a slow climb left the picture grey for seconds after
+ *  a strong moment, flight 2026-12-13). Never above g_ch0_top. One settle epoch after each step. */
 static void n3_ch0_agc(int fd, u32 pk)
 {
     if (!g_ch0_agc || g_ch0_idx < 0 || g_ch0_top < 0 || g_ch0_retry != 0u) return;
+    if (g_ch0_pending) return;                  /* step not sent yet */
     if (g_ch0_hold) { g_ch0_hold--; return; }   /* the last step lands one epoch later: skip its stale peaks */
     int ni = g_ch0_idx;
-    if (pk >= 2u * g_ch0_agc_pk_hi) {
-        ni += 3; g_ch0_hi = g_ch0_lo = 0u;
-    } else if (pk >= g_ch0_agc_pk_hi) {
+    if (pk >= g_ch0_agc_pk_hi) {
+        int n = -n3_ch0_steps(pk);
+        ni += (n < 1) ? 1 : n;
         g_ch0_lo = 0u;
-        if (++g_ch0_hi >= 2u) { ni += 1; g_ch0_hi = 0u; }
     } else if (pk < g_ch0_agc_pk_lo) {
-        g_ch0_hi = 0u;
-        if (++g_ch0_lo >= 4u) { ni -= 1; g_ch0_lo = 0u; }
+        if (++g_ch0_lo >= 2u) {
+            int n = n3_ch0_steps(pk);
+            ni -= (n < 1) ? 1 : n;
+            g_ch0_lo = 0u;
+        }
     } else {
-        g_ch0_hi = g_ch0_lo = 0u;
+        g_ch0_lo = 0u;
     }
     if (ni > CH0_AGC_MAX_IDX) ni = CH0_AGC_MAX_IDX;
     if (ni < g_ch0_top) ni = g_ch0_top;
@@ -2733,8 +2746,8 @@ static void n3_ch0_agc(int fd, u32 pk)
         g_ch0_idx = ni;
     } else {
         n3_ch0_set_idx(fd, ni);
+        g_ch0_hold = 1u;
     }
-    g_ch0_hold = 2u;
     char b[112], *p = b;
     p = buf_str(p, "[ch0agc] idx "); p = buf_u64(p, (u64)from); p = buf_str(p, "->"); p = buf_u64(p, (u64)ni);
     p = buf_str(p, " r25 "); p = buf_hex16(p, N3_CH0_TAB[ni]); p = buf_str(p, " pk "); p = buf_u64(p, pk);
@@ -4665,7 +4678,7 @@ int c_main(int argc, char **argv)
                     s2_cmd_stream_to_ring(fd, CMD_IQ_FIELD_FM, epoch_bytes, asel, gain_a2, fm_flags,
                                           &rsp, 3000) == 0) {
                     if (gain_a2 && g_gain_pending == (s32)(gain_a2 & 0xffu)) g_gain_pending = -1;
-                    if (ch0_a2 && g_ch0_pending == ch0_a2) g_ch0_pending = 0u;
+                    if (ch0_a2 && g_ch0_pending == ch0_a2) { g_ch0_pending = 0u; g_ch0_hold = 1u; }
                     dead_streak = 0u;
                     u64 usb_dt_ms = (now_us() - t_u0) / 1000ULL;
                     __atomic_store_n(&g_bb_usb_ms, (u32)usb_dt_ms, __ATOMIC_RELAXED);
@@ -4722,7 +4735,8 @@ int c_main(int argc, char **argv)
                         }
                     }
 
-                    if (g_n3_0900) n3_ch0_agc(fd, cur_pk_iq);
+                    /* DUAL reports its level ~2.4x the single-antenna peak at the same RMS (2026-12-13): rescale */
+                    if (g_n3_0900) n3_ch0_agc(fd, asel == 4u ? (cur_pk_iq * 5u) / 12u : cur_pk_iq);
                     if (g_rf_gain_mode == 0 && !g_n3_0900) { /* N3 0900: no AUTO steps (see seize_apply) */
                         u32 up_thr = (g_rf_gain_idx == 12) ? 95u :
                                      ((g_rf_gain_idx == 4) ? 85u : ((g_rf_gain_idx < 4) ? 115u : 175u));
