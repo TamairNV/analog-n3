@@ -237,31 +237,6 @@ static void sv_fill_rect(uint32_t *fb, int dst_w, int dst_h,
     }
 }
 
-static void sv_blend_rect(uint32_t *fb, int dst_w, int dst_h,
-                          int x, int y, int w, int h, uint32_t rgb, int alpha)
-{
-    if (!fb || w <= 0 || h <= 0) return;
-    if (alpha >= 255) { sv_fill_rect(fb, dst_w, dst_h, x, y, w, h, 0xff000000u | rgb); return; }
-    if (alpha <= 0) return;
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = x + w > dst_w ? dst_w : x + w;
-    int y1 = y + h > dst_h ? dst_h : y + h;
-    uint32_t a  = (uint32_t)alpha;
-    uint32_t ia = 256u - a;
-    uint32_t s_rb = (rgb & 0x00ff00ffu) * a;
-    uint32_t s_g  = (rgb & 0x0000ff00u) * a;
-    for (int py = y0; py < y1; py++) {
-        uint32_t *row = fb + (size_t)py * (size_t)dst_w;
-        for (int px = x0; px < x1; px++) {
-            uint32_t d = row[px];
-            uint32_t rb = ((s_rb + (d & 0x00ff00ffu) * ia) >> 8) & 0x00ff00ffu;
-            uint32_t g  = ((s_g  + (d & 0x0000ff00u) * ia) >> 8) & 0x0000ff00u;
-            row[px] = 0xff000000u | rb | g;
-        }
-    }
-}
-
 static void sv_draw_text(uint32_t *fb, int dst_w, int dst_h,
                          int x, int y, const char *s, int scale, uint32_t col, int max_x)
 {
@@ -341,7 +316,8 @@ void sv_draw_popup(uint32_t *dst_fb, int dst_w, int dst_h, const sv_popup_t *pop
     int w = SV_POP_W;
     int h = SV_POP_H;
 
-    uint32_t accent = 0xff2fd3c8u; /* SETUP: cyan */
+    /* Brutalist card: one state colour (progress fill + badge block), everything else black and white. */
+    uint32_t accent = 0xffffe600u; /* SETUP: safety yellow */
     const char *badge = "VOLATILE RAM";
     const char *footer = "100% VOLATILE RAM - CANCEL OR REBOOT RESTORES STOCK O4";
     if (pop->kind == SV_POP_REVERT) {
@@ -349,34 +325,34 @@ void sv_draw_popup(uint32_t *dst_fb, int dst_w, int dst_h, const sv_popup_t *pop
         badge  = "HW RESET";
         footer = "WIPING VOLATILE RF RAM - RESTORING STOCK DJI O4 DIGITAL";
     } else if (pop->kind == SV_POP_DONE) {
-        accent = 0xffb6ff3bu; /* DONE: lime */
+        accent = 0xffffffffu; /* DONE: white */
         badge  = "COMPLETE";
     } else if (pop->kind == SV_POP_ERROR) {
-        accent = 0xffff5252u; /* ERROR: coral red */
+        accent = 0xffff3b30u; /* ERROR: red */
         badge  = "AUTO REVERT";
         footer = "REBOOTING GOGGLES ALWAYS RESTORES STOCK DJI O4";
     }
+    const uint32_t ink = 0xff0a0a0au, paper = 0xffffffffu;
 
-    /* Dark slate modal card + subtle header bar */
-    sv_blend_rect(dst_fb, dst_w, dst_h, x, y, w, h, 0x0a1622u, 238);
-    sv_fill_rect(dst_fb, dst_w, dst_h, x, y, w, 48, 0xff102436u);
+    /* Hard offset shadow, opaque body, solid white header bar, square 4 px white border */
+    sv_fill_rect(dst_fb, dst_w, dst_h, x + 8, y + 8, w, h, 0xff000000u);
+    sv_fill_rect(dst_fb, dst_w, dst_h, x, y, w, h, ink);
+    sv_fill_rect(dst_fb, dst_w, dst_h, x, y, w, 52, paper);
+    sv_fill_rect(dst_fb, dst_w, dst_h, x, y, w, 4, paper);
+    sv_fill_rect(dst_fb, dst_w, dst_h, x, y + h - 4, w, 4, paper);
+    sv_fill_rect(dst_fb, dst_w, dst_h, x, y, 4, h, paper);
+    sv_fill_rect(dst_fb, dst_w, dst_h, x + w - 4, y, 4, h, paper);
 
-    /* Clean 1 px uniform outer border (no fat left stripe) */
-    sv_fill_rect(dst_fb, dst_w, dst_h, x, y, w, 1, accent);
-    sv_fill_rect(dst_fb, dst_w, dst_h, x, y + h - 1, w, 1, accent);
-    sv_fill_rect(dst_fb, dst_w, dst_h, x, y, 1, h, accent);
-    sv_fill_rect(dst_fb, dst_w, dst_h, x + w - 1, y, 1, h, accent);
-    sv_fill_rect(dst_fb, dst_w, dst_h, x + 1, y + 48, w - 2, 1, 0xff1f3b52u);
-
-    /* Header title & right badge */
-    sv_draw_text(dst_fb, dst_w, dst_h, x + 28, y + 17, "AnalG3N ANALOG SOURCE", 2, accent, x + w - 220);
+    /* Header title (black on white) and state badge (black on a state-colour block) */
+    sv_draw_text(dst_fb, dst_w, dst_h, x + 28, y + 19, "ANALOG SOURCE", 2, ink, x + w - 220);
     int badge_w = (int)strlen(badge) * 12;
-    sv_draw_text(dst_fb, dst_w, dst_h, x + w - 28 - badge_w, y + 17, badge, 2, 0xff8ec5e8u, x + w - 12);
+    sv_fill_rect(dst_fb, dst_w, dst_h, x + w - 40 - badge_w, y + 12, badge_w + 24, 30, ink);
+    sv_draw_text(dst_fb, dst_w, dst_h, x + w - 28 - badge_w, y + 19, badge, 2, accent, x + w - 12);
 
     /* Main headline (scale 3) + detail subtitle (scale 2) */
-    sv_draw_text(dst_fb, dst_w, dst_h, x + 36, y + 74, pop->line1, 3, 0xffe8f7ffu, x + w - 36);
+    sv_draw_text(dst_fb, dst_w, dst_h, x + 36, y + 74, pop->line1, 3, paper, x + w - 36);
     if (pop->line2[0]) {
-        sv_draw_text(dst_fb, dst_w, dst_h, x + 36, y + 124, pop->line2, 2, 0xff8ec5e8u, x + w - 36);
+        sv_draw_text(dst_fb, dst_w, dst_h, x + 36, y + 124, pop->line2, 2, 0xffa0a0a0u, x + w - 36);
     }
 
     /* Progress bar + percentage readout */
@@ -384,20 +360,19 @@ void sv_draw_popup(uint32_t *dst_fb, int dst_w, int dst_h, const sv_popup_t *pop
     int by = y + 170;
     int bw = w - 144;
     int bh = 24;
-    sv_fill_rect(dst_fb, dst_w, dst_h, bx, by, bw, bh, 0xff142838u);
-    sv_fill_rect(dst_fb, dst_w, dst_h, bx, by, bw, 1, 0xff284862u);
-    sv_fill_rect(dst_fb, dst_w, dst_h, bx, by + bh - 1, bw, 1, 0xff284862u);
-    int fill_w = ((bw - 4) * pop->pct) / 100;
+    sv_fill_rect(dst_fb, dst_w, dst_h, bx, by, bw, bh, paper);
+    sv_fill_rect(dst_fb, dst_w, dst_h, bx + 2, by + 2, bw - 4, bh - 4, ink);
+    int fill_w = ((bw - 8) * pop->pct) / 100;
     if (fill_w > 0) {
-        sv_fill_rect(dst_fb, dst_w, dst_h, bx + 2, by + 2, fill_w, bh - 4, accent);
+        sv_fill_rect(dst_fb, dst_w, dst_h, bx + 4, by + 4, fill_w, bh - 8, accent);
     }
     char pct_txt[16];
     snprintf(pct_txt, sizeof(pct_txt), "%3d%%", pop->pct);
-    sv_draw_text(dst_fb, dst_w, dst_h, bx + bw + 18, by + 5, pct_txt, 2, 0xffe8f7ffu, x + w - 12);
+    sv_draw_text(dst_fb, dst_w, dst_h, bx + bw + 18, by + 5, pct_txt, 2, paper, x + w - 12);
 
     /* Footer volatile-RAM / reboot assurance */
-    sv_fill_rect(dst_fb, dst_w, dst_h, x + 24, y + h - 50, w - 48, 1, 0xff1c3346u);
-    sv_draw_text(dst_fb, dst_w, dst_h, x + 36, y + h - 34, footer, 2, 0xff7c93a3u, x + w - 24);
+    sv_fill_rect(dst_fb, dst_w, dst_h, x + 24, y + h - 50, w - 48, 2, 0xff3a3a3au);
+    sv_draw_text(dst_fb, dst_w, dst_h, x + 36, y + h - 34, footer, 2, 0xffa0a0a0u, x + w - 24);
 }
 
 /* Pure 2x centered upscale blit (640x360 -> 1280x720 at x=320, y=180) into 1920x1080 ARGB.
@@ -670,6 +645,87 @@ static void sv_black_probe(const uint32_t *surf, const sv_scaler_t *scl, int pat
     }
     if (hit) __atomic_add_fetch(&g_blk_ev[path & 3], 1UL, __ATOMIC_RELAXED);
 }
+
+
+#include <link.h>
+#include <elf.h>
+
+typedef struct { const char *lib; const char *sym; void *out; } sv_symq_t;
+
+static int sv_name_ends_with(const char *path, const char *lib)
+{
+    if (!path || !*path) return 0;
+    size_t pl = strlen(path), ll = strlen(lib);
+    if (pl < ll || strcmp(path + pl - ll, lib) != 0) return 0;
+    return pl == ll || path[pl - ll - 1] == '/';
+}
+
+static int sv_symq_cb(struct dl_phdr_info *info, size_t sz, void *arg)
+{
+    (void)sz;
+    sv_symq_t *q = (sv_symq_t *)arg;
+    if (!sv_name_ends_with(info->dlpi_name, q->lib)) return 0;
+    const ElfW(Dyn) *dyn = NULL;
+    for (int i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC)
+            dyn = (const ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    if (!dyn) return 0;
+    const ElfW(Sym) *symtab = NULL;
+    const char *strtab = NULL;
+    const uint32_t *gnu = NULL, *sysv = NULL;
+    for (; dyn->d_tag != DT_NULL; dyn++) {
+        ElfW(Addr) v = dyn->d_un.d_ptr;
+        /* Bionic leaves d_ptr unrelocated (glibc relocates it): add the load bias only when needed */
+        if (v < info->dlpi_addr) v += info->dlpi_addr;
+        if (dyn->d_tag == DT_SYMTAB) symtab = (const ElfW(Sym) *)v;
+        else if (dyn->d_tag == DT_STRTAB) strtab = (const char *)v;
+        else if (dyn->d_tag == DT_GNU_HASH) gnu = (const uint32_t *)v;
+        else if (dyn->d_tag == DT_HASH) sysv = (const uint32_t *)v;
+    }
+    if (!symtab || !strtab) return 0;
+    uint32_t nsyms = 0;
+    if (sysv) {
+        nsyms = sysv[1];
+    } else if (gnu) {
+        uint32_t nbuckets = gnu[0], symoff = gnu[1], bloom = gnu[2];
+        const uint32_t *buckets = gnu + 4 + bloom * (sizeof(ElfW(Addr)) / 4);
+        const uint32_t *chain = buckets + nbuckets;
+        uint32_t last = 0;
+        for (uint32_t b = 0; b < nbuckets; b++)
+            if (buckets[b] > last) last = buckets[b];
+        if (last >= symoff) {
+            while ((chain[last - symoff] & 1u) == 0) last++;
+            nsyms = last + 1;
+        }
+    }
+    for (uint32_t i = 1; i < nsyms; i++) {
+        const ElfW(Sym) *s = &symtab[i];
+        if (s->st_shndx == SHN_UNDEF || s->st_value == 0) continue;
+        if (strcmp(strtab + s->st_name, q->sym) == 0) {
+            q->out = (void *)(info->dlpi_addr + s->st_value);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Find an exported symbol in an already-loaded library by file name, whatever namespace or RTLD_LOCAL it was
+ *  loaded with (N3: the loader dlopens mods RTLD_LOCAL from flat /vendor, so dlopen NOLOAD cannot see them). */
+static void *sv_loaded_sym(const char *lib, const char *sym)
+{
+    sv_symq_t q = { lib, sym, NULL };
+    dl_iterate_phdr(sv_symq_cb, &q);
+    return q.out;
+}
+
+/** Where the loader may have dlopen'd the menu mod (RTLD_LOCAL, so RTLD_DEFAULT cannot see it):
+ *  G3 installer dir, N3 flat /vendor, session dir, then bare name. */
+static const char *const SV_MENU_SO_PATHS[] = {
+    "/vendor/odji/mods/mod_analog_menu.so",
+    "/vendor/mod_analog_menu.so",
+    "/data/local/tmp/odji/mods/mod_analog_menu.so",
+    "mod_analog_menu.so",
+};
 
 #ifndef ODJI_SDR_VIEW_TEST
 
@@ -1422,13 +1478,19 @@ static void sv_pre_push(void)
 static void sv_resolve_menu_api(void)
 {
     if (g_menu_ver && g_menu_composite) return;
-    void *h = dlopen("/vendor/odji/mods/mod_analog_menu.so", RTLD_NOW | RTLD_NOLOAD);
-    if (!h) h = dlopen("/data/local/tmp/odji/mods/mod_analog_menu.so", RTLD_NOW | RTLD_NOLOAD);
-    if (!h) h = dlopen("mod_analog_menu.so", RTLD_NOW | RTLD_NOLOAD);
+    void *h = NULL;
+    for (size_t i = 0; !h && i < sizeof SV_MENU_SO_PATHS / sizeof SV_MENU_SO_PATHS[0]; i++)
+        h = dlopen(SV_MENU_SO_PATHS[i], RTLD_NOW | RTLD_NOLOAD);
     if (h) {
         g_menu_ver = (unsigned long (*)(void))dlsym(h, "odji_analog_menu_version");
         g_menu_composite = (int (*)(uint32_t *, int))dlsym(h, "odji_analog_menu_composite");
         g_menu_composite_rect = (int (*)(uint32_t *, int, int *, int *, int *, int *))dlsym(h, "odji_analog_menu_composite_rect");
+    }
+    if (!g_menu_ver || !g_menu_composite) {
+        g_menu_ver = (unsigned long (*)(void))sv_loaded_sym("mod_analog_menu.so", "odji_analog_menu_version");
+        g_menu_composite = (int (*)(uint32_t *, int))sv_loaded_sym("mod_analog_menu.so", "odji_analog_menu_composite");
+        g_menu_composite_rect = (int (*)(uint32_t *, int, int *, int *, int *, int *))
+            sv_loaded_sym("mod_analog_menu.so", "odji_analog_menu_composite_rect");
     }
     if (!g_menu_ver)
         g_menu_ver = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "odji_analog_menu_version");
@@ -1439,6 +1501,9 @@ static void sv_resolve_menu_api(void)
     if (g_menu_ver && g_menu_composite) {
         sv_log("resolved analog-menu live composite API (%p, %p)",
                (void *)g_menu_ver, (void *)g_menu_composite);
+    } else {
+        static int warned;
+        if (!warned++) sv_log("analog-menu composite API not found yet (will retry)");
     }
 }
 
@@ -1916,7 +1981,8 @@ static void sv_poll_buttons(int *fds, int nfds,
             }
         }
     }
-    /* Hold physical Stick UP (>= 600 ms) opens Analog Menu when menu is closed & no popup is running */
+    /* Hold physical Stick UP (>= 600 ms) opens the Analog Menu (also in DJI digital: on the N3 it is the
+     * only entry, Switch Aircraft is G3-only). Long-press BACK below only opens it in live analog. */
     if (*up_down_ms > 0 && !*up_trig && (now - *up_down_ms) >= 600L) {
         *up_trig = 1;
         if (!popup_active && !sv_file_exists(SV_ANALOG_ON)) {
@@ -1931,7 +1997,7 @@ static void sv_poll_buttons(int *fds, int nfds,
         if (sv_file_exists(SV_ANALOG_ON)) {
             unlink(SV_ANALOG_ON);
             sv_log("long-press BACK -> closed analog-on");
-        } else if (!popup_active) {
+        } else if (video_active && !popup_active) {
             int fd = open(SV_ANALOG_ON, O_WRONLY | O_CREAT | O_TRUNC, 0666);
             if (fd >= 0) close(fd);
             sv_log("long-press BACK -> opened analog-on");

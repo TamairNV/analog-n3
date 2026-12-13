@@ -6,6 +6,7 @@
 #include <assert.h>
 
 #define ODJI_SDR_VIEW_TEST
+#include <dlfcn.h>
 #include "sdr_view.c"
 
 static void dump_ppm(const char *path, const uint32_t *fb, int w, int h)
@@ -125,13 +126,24 @@ int main(int argc, char **argv)
     sv_draw_popup(fb, SV_FRAME_W, SV_FRAME_H, &pop);
     assert(fb[0] == 0xff223344u);
     assert(fb[(SV_POP_Y - 1) * SV_FRAME_W + SV_POP_X] == 0xff223344u);
-    assert(fb[SV_POP_Y * SV_FRAME_W + SV_POP_X] == 0xff2fd3c8u); /* cyan SETUP border */
+    /* Brutalist card: square 4 px white border, solid white header bar, opaque black body,
+     * hard black offset shadow, state colour on the progress fill. */
+#define POPPX(dx, dy) fb[(SV_POP_Y + (dy)) * SV_FRAME_W + SV_POP_X + (dx)]
+    assert(POPPX(0, 0) == 0xffffffffu);                        /* square corner, white border */
+    assert(POPPX(3, 120) == 0xffffffffu);                      /* border is 4 px thick */
+    assert(POPPX(SV_POP_W / 2, 8) == 0xffffffffu);             /* solid white header bar */
+    assert(POPPX(12, 100) == 0xff0a0a0au);                     /* opaque near-black body */
+    assert(POPPX(SV_POP_W + 4, SV_POP_H + 4) == 0xff000000u); /* hard shadow below-right */
+    assert(POPPX(SV_POP_W + 4, 2) == 0xff223344u);             /* shadow is offset, not blurred */
+    assert(POPPX(36 + 6, 170 + 10) == 0xffffe600u);            /* SETUP progress fill: yellow */
     if (argc >= 2) dump_ppm(argv[1], fb, SV_FRAME_W, SV_FRAME_H);
 
     for (size_t i = 0; i < (size_t)SV_FRAME_W * SV_FRAME_H; i++) fb[i] = 0xff223344u;
     assert(sv_parse_popup("REVERT|50|REVERTING TO STOCK DIGITAL RF...|WIPING VOLATILE RF RAM (HW RESET)", &pop) == 1);
     sv_draw_popup(fb, SV_FRAME_W, SV_FRAME_H, &pop);
-    assert(fb[SV_POP_Y * SV_FRAME_W + SV_POP_X] == 0xffffb830u); /* amber REVERT border */
+    assert(POPPX(0, 0) == 0xffffffffu);                        /* same white border for every state */
+    assert(POPPX(36 + 6, 170 + 10) == 0xffffb830u);            /* REVERT progress fill: amber */
+#undef POPPX
     if (argc >= 3) dump_ppm(argv[2], fb, SV_FRAME_W, SV_FRAME_H);
 
     /* Native 1080p DJI G3 Design #4 HUD unpack, customization (side/layout/font/size/color), and composite tests */
@@ -255,6 +267,22 @@ int main(int argc, char **argv)
         free(ref);
         printf("  SHM3 scaled presenter rows OK\n");
         printf("  black-band probe OK\n");
+    }
+
+    /* N3 installs mods flat in /vendor (no /vendor/odji/mods dir) and the loader dlopens them RTLD_LOCAL, so
+     * the menu composite API is only reachable by that exact path: without it analog video hides the menu. */
+    {
+        int found = 0;
+        for (size_t i = 0; i < sizeof SV_MENU_SO_PATHS / sizeof SV_MENU_SO_PATHS[0]; i++)
+            if (strcmp(SV_MENU_SO_PATHS[i], "/vendor/mod_analog_menu.so") == 0) found = 1;
+        assert(found);
+        printf("  menu API lookup covers N3 flat /vendor OK\n");
+        /* In-memory export lookup must work for a library we did not dlopen ourselves */
+        void *want = dlsym(RTLD_DEFAULT, "strlen");
+        assert(want && sv_loaded_sym("libc.so", "strlen") == want);
+        assert(sv_loaded_sym("libc.so", "no_such_symbol_xyz") == NULL);
+        assert(sv_loaded_sym("no_such_lib_xyz.so", "strlen") == NULL);
+        printf("  in-memory export lookup OK\n");
     }
 
     free(src);

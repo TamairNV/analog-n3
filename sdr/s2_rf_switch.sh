@@ -17,13 +17,19 @@
 
 ODJI_DIR="/data/local/tmp/odji"
 VENDOR_ODJI="/vendor/odji"
+# Helpers: /vendor/odji (G3 installer), then flat /vendor (N3: dji_services cannot exec from /data, and N3
+# /vendor only takes flat files), then /data/local/tmp (root shell sessions).
 if [ -x "$VENDOR_ODJI/die_probe" ]; then
     DIE_PROBE="$VENDOR_ODJI/die_probe"
+elif [ -x "/vendor/die_probe" ]; then
+    DIE_PROBE="/vendor/die_probe"
 else
     DIE_PROBE="/data/local/tmp/die_probe"
 fi
 if [ -x "$VENDOR_ODJI/s2_usb3_ctl" ]; then
     USB3_CTL="$VENDOR_ODJI/s2_usb3_ctl"
+elif [ -x "/vendor/s2_usb3_ctl" ]; then
+    USB3_CTL="/vendor/s2_usb3_ctl"
 else
     USB3_CTL="/data/local/tmp/s2_usb3_ctl"
 fi

@@ -750,7 +750,7 @@ static u32 g_cv_fs;
 static int g_sat_pct = 60;            /* analog.cmd set-sat: colour saturation, % of the standard level */
 /* analog.cmd "set-clickmed off|3|5|auto [t3 t5]": decoder FM click filter (cvbs_cfg_t.click_med). Auto switches to
  * a median of 3 / 5 samples above t3 / t5 clicks per 10000 samples (weak signal: ~+2.5-3 dB offline). */
-static int g_click_med = 0, g_cm_t3 = 30, g_cm_t5 = 100;
+static int g_click_med = -1, g_cm_t3 = 30, g_cm_t5 = 100;
 static int g_fp16_on = 1;             /* analog.cmd set-fp16 0|1: half-precision decode where the CPU has it (A/B) */
 static int g_ntsc_vflip = 1;          /* analog.cmd set-ntsc-vflip: NTSC V axis sign, 1 = SMPTE 170M */
 static int g_aspect_16_9  = 0;        /* 0 = 4:3 native FPV (480x360), 1 = 16:9 widescreen (640x360) */
@@ -1821,34 +1821,37 @@ static void render_scan_progress(u32 done, u32 total, u32 cur_b, u32 cur_c, u32 
     u32 slot = 0u;
     u32 *dst = shm_acquire_draw_buf(&slot);
 
-    px_fill_buf(dst, 0, 0, CANVAS_W, CANVAS_H, 0xff08121c);
-    px_fill_buf(dst, 110, 112, 420, 136, 0xff102436);
-    px_fill_buf(dst, 110, 112, 420, 2, 0xff2fd3c8);
-    px_fill_buf(dst, 110, 246, 420, 2, 0xff2fd3c8);
-    px_fill_buf(dst, 110, 112, 2, 136, 0xff2fd3c8);
-    px_fill_buf(dst, 528, 112, 2, 136, 0xff2fd3c8);
+    /* Brutalist card: black field, hard shadow, square white border, white header bar, yellow progress. */
+    px_fill_buf(dst, 0, 0, CANVAS_W, CANVAS_H, 0xff000000);
+    px_fill_buf(dst, 114, 116, 420, 136, 0xff3a3a3a);
+    px_fill_buf(dst, 110, 112, 420, 136, 0xff0a0a0a);
+    px_fill_buf(dst, 110, 112, 420, 24, 0xffffffff);
+    px_fill_buf(dst, 110, 246, 420, 2, 0xffffffff);
+    px_fill_buf(dst, 110, 112, 2, 136, 0xffffffff);
+    px_fill_buf(dst, 528, 112, 2, 136, 0xffffffff);
 
-    px_text_buf(dst, 132, 128, "AUTO SCANNING 5.8 GHZ ANALOG CHANNELS", 0xffe8f7ff);
+    px_text_buf(dst, 122, 120, "AUTO SCANNING 5.8 GHZ ANALOG CHANNELS", 0xff0a0a0a);
     char l1[96], *p = l1;
     p = buf_str(p, "CHECKING ");
     p = buf_str(p, BAND_NAMES[cur_b]); p = buf_u64(p, cur_c + 1u);
     p = buf_str(p, " "); p = buf_u64(p, cur_mhz); p = buf_str(p, " MHZ   (");
     p = buf_u64(p, done); p = buf_str(p, " / "); p = buf_u64(p, total); p = buf_str(p, ")");
-    px_text_buf(dst, 132, 152, l1, 0xff7de3ff);
+    px_text_buf(dst, 132, 152, l1, 0xffffffff);
 
-    /* Progress bar */
-    px_fill_buf(dst, 132, 174, 376, 16, 0xff061018);
+    /* Progress bar: white outline, black well, yellow fill */
+    px_fill_buf(dst, 132, 174, 376, 16, 0xffffffff);
+    px_fill_buf(dst, 133, 175, 374, 14, 0xff0a0a0a);
     u32 pw = total ? (done * 372u) / total : 0u;
     if (pw > 372u) pw = 372u;
-    if (pw > 0u) px_fill_buf(dst, 134, 176, pw, 12, 0xff2fd3c8);
+    if (pw > 0u) px_fill_buf(dst, 134, 176, pw, 12, 0xffffe600);
 
     char l2[96], *q = l2;
     q = buf_str(q, "STRONGEST: ");
     q = buf_str(q, BAND_NAMES[best_b]); q = buf_u64(q, best_c + 1u);
     q = buf_str(q, " "); q = buf_u64(q, BAND_FREQ[best_b][best_c]);
     q = buf_str(q, " MHZ  "); q = buf_s64(q, best_db); q = buf_str(q, " DBM");
-    px_text_buf(dst, 132, 206, l2, 0xffb6ff3b);
-    px_text_buf(dst, 132, 224, "TUNING AUTOMATICALLY WHEN DONE...", 0xff9ec0d8);
+    px_text_buf(dst, 132, 206, l2, 0xffffe600);
+    px_text_buf(dst, 132, 224, "TUNING AUTOMATICALLY WHEN DONE...", 0xffa0a0a0);
 
     shm_commit_draw_buf(slot, 2u, cur_mhz, best_db, 0u, 0u, ++g_scan_seq);
 }
@@ -2641,6 +2644,7 @@ static u64 g_ch0_try_us = 0ULL;
  *  idx >= HYB_SINGLE_IDX for HYB_SINGLE_N epochs; back to DUAL at once when it climbs to idx <= HYB_DUAL_IDX. */
 static int g_hyb_dual = 1;
 static u32 g_hyb_n = 0u;
+static u64 g_hyb_us = 0ULL;   /* last switch to single: stay at least 1.5 s */
 #define HYB_SINGLE_IDX 9     /* AGC 10 dB below its top: ~40 dB SNR, a 20 dB fade still leaves a clean picture */
 #define HYB_DUAL_IDX   6
 #define HYB_SINGLE_N   12u
@@ -3851,7 +3855,7 @@ int c_main(int argc, char **argv)
     u32 cur_freq = 5806u;
     u32 cur_band = 4u;
     u32 cur_ch   = 5u;
-    u32 cur_ant  = 0u;
+    u32 cur_ant  = 6u;  /* N3: hybrid (DUAL when weak, best single when strong) */
     u32 last_tuned_nf = 0u;
     s32 cur_dbm  = -105;
     u32 frames   = 0u;
@@ -4162,7 +4166,7 @@ int c_main(int argc, char **argv)
                             else if (starts_with(av, "hybrid")) cur_ant = 6u; /* DUAL when weak, best single when strong */
                             else {
                                 s32 v = parse_dec(av);
-                                if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 5u : (u32)v;
+                                if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 6u : (u32)v;  /* menu "DUAL" (5) -> hybrid on the N3 */
                             }
                             /* The menu re-sends this on every apply: only an actual change may
                              * clear the DUAL fallback or re-arm the AUTO probe (a cold DMA restart). */
@@ -4747,15 +4751,19 @@ int c_main(int argc, char **argv)
                     }
 
                     /* DUAL reports its level ~2.4x the single-antenna peak at the same RMS (2026-12-13): rescale */
+                    {   /* an antenna change (hybrid, AUTO pick) gives a few epochs of misleading level: let it settle */
+                        static u32 s_agc_asel = 0xffu;
+                        if (asel != s_agc_asel) { s_agc_asel = asel; g_ch0_hold = 3u; g_ch0_lo = 0u; }
+                    }
                     if (g_n3_0900) n3_ch0_agc(fd, asel == 4u ? (cur_pk_iq * 5u) / 12u : cur_pk_iq);
                     if (cur_ant == 6u && g_ch0_idx >= 0) {
                         if (g_hyb_dual && g_ch0_idx >= HYB_SINGLE_IDX) {
                             if (++g_hyb_n >= HYB_SINGLE_N) {
-                                g_hyb_dual = 0; g_hyb_n = 0u;
+                                g_hyb_dual = 0; g_hyb_n = 0u; g_hyb_us = now_us();
                                 g_ant_probe_idx = 0u; g_ant_probe_rem = 1u;   /* pick the best single chain */
                                 out_str("[hybrid] strong -> best single antenna\n");
                             }
-                        } else if (!g_hyb_dual && g_ch0_idx <= HYB_DUAL_IDX) {
+                        } else if (!g_hyb_dual && g_ch0_idx <= HYB_DUAL_IDX && now_us() - g_hyb_us >= 1500000ULL) {
                             g_hyb_dual = 1; g_hyb_n = 0u;
                             out_str("[hybrid] weak -> DUAL\n");
                         } else {
