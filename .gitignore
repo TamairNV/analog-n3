@@ -39,3 +39,6 @@ installer/backups/*
 !installer/backups/.gitkeep
 sdr/dumps/
 sdr/cvbs/captures/
+
+# build/patch backups and local artifacts
+*.orig
