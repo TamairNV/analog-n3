@@ -75,7 +75,7 @@
 #define AM_BG_DIR       AM_DIR "/bg"
 #define AM_THEME_DIR    AM_DIR "/themes"
 #define AM_DEFAULT_THEME "brutal"
-#define AM_DEFAULT_BG   "brutal.jpg"
+#define AM_DEFAULT_BG   "stock"
 #define AM_VERSION      ANALG3N_VERSION   /* single source: mods/analg3n_version.h */
 
 /* Cascade geometry on 1920x1080 OLED */

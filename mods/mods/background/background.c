@@ -205,8 +205,6 @@ static void bg_load_conf(char *buf, size_t n)
     if (!bg_has_key(buf, "home")) {
         if (access(BG_DIR "/home.jpg", R_OK) == 0)
             bg_append(buf, n, "home=" BG_DIR "/home.jpg\n");
-        else if (access(BG_DIR "/brutal.jpg", R_OK) == 0)
-            bg_append(buf, n, "home=" BG_DIR "/brutal.jpg\n");
     }
     if (!bg_has_key(buf, "idle") && access(BG_DIR "/idle.jpg", R_OK) == 0)
         bg_append(buf, n, "idle=" BG_DIR "/idle.jpg\n");
