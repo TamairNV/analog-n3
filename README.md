@@ -219,9 +219,11 @@ python3 tools/g3_mirror.py --debug  # Overlay live FPS, Push Hz, Encode ms & Bit
 | Goggles | Board / Firmware | Analog RX & Display Features | Install Mode |
 |---|---|---|---|
 | **DJI Goggles 3** | `e3t_zv902` · fw `01.00.1600` (`10.00.67.17`) | `DUAL MRC (ANT2+3)`, `AUTO 4CH`, OLED refresh matched to NTSC / PAL | **One-Click Permanent Installer** + **RAM-Only** |
-| **DJI Goggles N3** | `e3t_zv300` · fw `01.00.0900` | `DUAL MRC (ANT2+3)`, `AUTO 2CH` (60 Hz LCD; G3-only options auto-hidden) | **RAM-Only Volatile Mode** |
+| **DJI Goggles N3** | `e3t_zv300` · fw `01.00.0900` | `DUAL MRC (ANT2+3)`, `AUTO 2CH` (60 Hz LCD; G3-only options auto-hidden) | **RAM-Only** + **Permanent Auto-Start** (`gps.default.so` boot hook) |
 
 > Update Goggles 3 to firmware `01.00.1600` via *DJI Assistant 2* before running the permanent installer. This repository ships **zero** proprietary DJI firmware images or libraries.
+>
+> **Goggles N3 (`e3t_zv300`, fw `01.00.0900`) port:** every boot comes up 100% stock DJI O4 digital and loads the mods about 15 s later, with no PC attached; the Cascade menu composites over live analog video. Auto-start is added by turning a spare `DT_SONAME` entry in your *own* `/vendor/lib64/gps.default.so` into `DT_NEEDED /vendor/b.so` (a freestanding, no-libc boot starter) using [`n3boot/patch_gps_hook.py`](n3boot/) — it is firmware-gated and ships **no** DJI file. Kill switch: `touch /data/local/tmp/odji/DISABLED`; full undo: write your stock `gps.default.so` back. This N3 port is community-tested and unofficial: keep a `/vendor` backup, and do not accept DJI firmware updates if you want to keep analog (newer firmware is untested and `01.00.1000` closes the root entry).
 
 ---
 
@@ -240,6 +242,7 @@ Boots natively with zero PC required. Checks firmware compatibility, enables ses
 Makes <b>zero</b> writes to <code>/vendor</code> or <code>/system</code>. Deploys purely to volatile RAM (<code>/data/local/tmp/odji/</code>), so rebooting your goggles immediately restores 100% factory stock firmware.
 <pre><code>./sdr/odji_analog_start.sh        # Launch live in RAM
 ./sdr/odji_analog_start.sh --stop # Revert RF &amp; UI immediately</code></pre>
+<b>Goggles N3:</b> for the prebuilt N3 package and a step-by-step guide (including optional permanent auto-start via <code>n3boot/patch_gps_hook.py</code>), see <a href="https://n3analog.tamairnv.co.uk">n3analog.tamairnv.co.uk</a>.
 </td>
 </tr>
 </table>
