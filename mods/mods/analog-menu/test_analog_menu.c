@@ -271,6 +271,17 @@ int main(int argc, char **argv)
     CHECK(t.data == 0xFF778899u, "legacy accent -> data");
     CHECK(t.accent == 0xFFAABBCCu, "legacy accent2 -> accent");
 
+    /* ---- theme: style keys (brutalist knobs) ---- */
+    am_theme_parse("{\"radius\":0,\"border_w\":4,\"shadow\":1,\"select_fill\":1,\"header_fill\":1}", &t);
+    CHECK(t.radius == 0 && t.border_w == 4 && t.shadow == 1 &&
+          t.select_fill == 1 && t.header_fill == 1, "theme style keys parse");
+    am_theme_parse("{\"name\":\"DJI Dark\",\"accent\":\"#00D1C1\",\"bg_alpha\":232}", &t);
+    CHECK(t.radius == -1 && t.border_w == 1 && t.shadow == 0 &&
+          t.select_fill == 0 && t.header_fill == 0, "theme style keys default (old theme unchanged)");
+    am_theme_parse("{\"border_w\":99,\"shadow\":7,\"radius\":-9,\"select_fill\":5}", &t);
+    CHECK(t.border_w == 12 && t.shadow == 2 && t.radius == -1 && t.select_fill == 1,
+          "theme style keys clamp");
+
     /* ---- settings round-trip (Analog + QoL fields) ---- */
     am_settings_t s, s2;
     am_settings_defaults(&s);

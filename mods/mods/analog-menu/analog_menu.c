@@ -110,6 +110,12 @@ typedef struct {
     am_rect_t panel;
     int      font_scale;
     char     bg_image[128];
+    /* Style knobs (defaults reproduce the original soft look). */
+    int      radius;       /* -1 per-element radii; >= 0 caps every corner radius (0 = square) */
+    int      border_w;     /* panel frame thickness in px */
+    int      shadow;       /* 0 soft blur, 1 hard black offset, 2 none */
+    int      select_fill;  /* 0 accent tint, 1 solid accent block with ground-coloured text */
+    int      header_fill;  /* 0 accent tint, 1 solid text-colour bar with ground-coloured title */
 } am_theme_t;
 
 typedef struct {
@@ -354,6 +360,8 @@ static void am_theme_defaults(am_theme_t *t)
     t->panel.w = AM_RAIL_W + AM_COL_GAP + AM_SUB_W;
     t->panel.h = AM_COL_H;
     t->font_scale = 2;
+    t->radius = -1;
+    t->border_w = 1;
 }
 
 int am_theme_parse(const char *json, am_theme_t *t)
@@ -376,6 +384,11 @@ int am_theme_parse(const char *json, am_theme_t *t)
     am_json_int(json, "bg_alpha", &t->bg_alpha);
     am_json_int(json, "font_scale", &t->font_scale);
     am_json_str(json, "background_image", t->bg_image, sizeof t->bg_image);
+    am_json_int(json, "radius", &t->radius);
+    am_json_int(json, "border_w", &t->border_w);
+    am_json_int(json, "shadow", &t->shadow);
+    am_json_int(json, "select_fill", &t->select_fill);
+    am_json_int(json, "header_fill", &t->header_fill);
 
     const char *p = am_json_find(json, "panel");
     if (p && *p == '{') {
@@ -394,6 +407,11 @@ int am_theme_parse(const char *json, am_theme_t *t)
     }
     t->bg_alpha = am_clampi(t->bg_alpha, 0, 255);
     t->font_scale = am_clampi(t->font_scale, 1, 4);
+    t->radius = am_clampi(t->radius, -1, 32);
+    t->border_w = am_clampi(t->border_w, 1, 12);
+    t->shadow = am_clampi(t->shadow, 0, 2);
+    t->select_fill = am_clampi(t->select_fill, 0, 1);
+    t->header_fill = am_clampi(t->header_fill, 0, 1);
     t->panel.w = am_clampi(t->panel.w, 320, AM_FRAME_W);
     t->panel.h = am_clampi(t->panel.h, 200, AM_FRAME_H);
     t->panel.x = am_clampi(t->panel.x, 0, AM_FRAME_W - t->panel.w);
