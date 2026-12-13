@@ -56,6 +56,20 @@ void cvbs_line_init(cvbs_t *d)
     }
     d->pp = S->act_us * d->spu / CVBS_W;
     d->lo_gb = 0.0;
+    /* click filter (cfg.click_med): band-pass fsc +- 1 MHz on the input grid, 7-tap Hamming-windowed sinc pair.
+     * The median output keeps this band from the unfiltered line, so colour survives the median. */
+    {
+        const double fs = (double)d->cfg.fs, f1 = (S->fsc - 1.0e6) / fs;
+        double f2 = (S->fsc + 1.0e6) / fs;
+        if (f2 > 0.49) f2 = 0.49;
+        for (int k = 0; k < 7; k++) {
+            const double n = (double)(k - 3);
+            double sw, cw;
+            m_sincos(CVBS_PI * n / 3.5, &sw, &cw);
+            const double w = 0.54 + 0.46 * cw;
+            d->cbp[k] = (float)(w * (2.0 * f2 * sincd(2.0 * f2 * n) - 2.0 * f1 * sincd(2.0 * f1 * n)));
+        }
+    }
 }
 
 /* carrier tables for the current line length (sequential, before a strip's lines are loaded) */
@@ -83,12 +97,43 @@ static double line_phase(const cvbs_std_t *S, int64_t lam)
     return CVBS_2PI * (x - m_floor(x));
 }
 
+/**
+ * Median width for this line's click filter (cfg.click_med): 0 = lone-click removal, 3 or 5 = median.
+ * Auto (-1) follows the field-level click rate: offline (tools/demod_bench.py) a median 5 in the weak-signal
+ * region is worth ~2.5-3 dB of CNR, and costs detail at strong signal, hence the switch.
+ */
+static int click_med_width(const cvbs_t *d)
+{
+    const int m = d->cfg.click_med;
+    if (m >= 0) return m == 3 || m == 5 ? m : 0;
+    const float cr = d->st.click_rate * 10000.0f;
+    return cr > (float)d->cfg.cm_t5 ? 5 : (cr > (float)d->cfg.cm_t3 ? 3 : 0);
+}
+
+#define MIN2(a, b) ((a) < (b) ? (a) : (b))
+#define MAX2(a, b) ((a) > (b) ? (a) : (b))
+#define MED3(a, b, c) MAX2(MIN2(a, b), MIN2(MAX2(a, b), c))
+/* mm = median of mk (3 or 5) samples of x; the ends (no full window) take x2 (the click-step line) */
+#define MEDIAN_LINE(T, x, x2, mm, nin, mk) do {                                              \
+        mm[0] = x2[0]; mm[1] = x2[1]; mm[(nin) - 2] = x2[(nin) - 2]; mm[(nin) - 1] = x2[(nin) - 1]; \
+        if ((mk) == 3) {                                                                     \
+            for (int i_ = 1; i_ < (nin) - 1; i_++) mm[i_] = MED3(x[i_ - 1], x[i_], x[i_ + 1]); \
+        } else {                                                                             \
+            for (int i_ = 2; i_ < (nin) - 2; i_++) {                                          \
+                T f_ = MAX2(MIN2(x[i_ - 2], x[i_ - 1]), MIN2(x[i_ + 1], x[i_ + 2]));         \
+                T g_ = MIN2(MAX2(x[i_ - 2], x[i_ - 1]), MAX2(x[i_ + 1], x[i_ + 2]));         \
+                mm[i_] = MED3(x[i_], f_, g_);                                                \
+            }                                                                                \
+        }                                                                                    \
+    } while (0)
+
 #if defined(__aarch64__)
-/* cvbs_line_load's input stage in half precision (cfg.fp16): clamp, FM click removal and the 8-tap interpolation,
- * 8 output pixels per pass (one 8-lane multiply each, then a pairwise-add tree). Returns the click count. */
+/* cvbs_line_load's input stage in half precision (cfg.fp16): clamp, FM click removal (or a median of mk samples)
+ * and the 8-tap interpolation, 8 output pixels per pass (one 8-lane multiply each, then a pairwise-add tree).
+ * Returns the click count (always the lone-click test, so the click rate does not depend on the filter). */
 __attribute__((target("fullfp16,neon")))
 static int load_px_f16(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b2, int nin, float lo, float hi, float sg,
-                       float spk, float agree, uint64_t P, uint64_t Q, cvbs_scr_t *sc, float *px)
+                       float spk, float agree, uint64_t P, uint64_t Q, cvbs_scr_t *sc, float *px, int mk)
 {
     _Float16 *x = (_Float16 *)sc->hraw, *x2 = (_Float16 *)sc->hraw2;
     const _Float16 hlo = (_Float16)lo, hhi = (_Float16)hi, hsg = (_Float16)sg, hspk = (_Float16)spk, hag = (_Float16)agree;
@@ -104,8 +149,22 @@ static int load_px_f16(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *
         x2[i] = click ? m : x[i];
         nclk += click;
     }
+    const _Float16 *src = x2;
+    if (mk && nin > 10) {                /* median of x, plus x2's chroma band: luma loses the clicks, colour stays */
+        _Float16 *mm = (_Float16 *)sc->hraw3;
+        MEDIAN_LINE(_Float16, x, x2, mm, nin, mk);
+        _Float16 cb[7];
+        for (int k = 0; k < 7; k++) cb[k] = (_Float16)d->cbp[k];
+        for (int i = 0; i < 3; i++) { x[i] = x2[i]; x[nin - 1 - i] = x2[nin - 1 - i]; }
+        for (int i = 3; i < nin - 3; i++) {
+            _Float16 acc = mm[i];
+            for (int k = 0; k < 7; k++) acc += cb[k] * (x2[i + k - 3] - mm[i + k - 3]);
+            x[i] = acc;
+        }
+        src = x;
+    }
     const float16_t *tab = (const float16_t *)&d->sinch[0][0];
-    const float16_t *xs = (const float16_t *)x2;
+    const float16_t *xs = (const float16_t *)src;
     int j = 0;
     for (; j + 8 <= PX_N; j += 8) {
         float16x8_t t[8];
@@ -152,9 +211,10 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
     uint64_t P = (uint64_t)((pos0 - (double)i0) * 4294967296.0), Q = (uint64_t)(pp * 4294967296.0);
     float *px = a->px;
     a->nin = nin;
+    const int mk = click_med_width(d);
 #if defined(__aarch64__)
     if (d->cfg.fp16)
-        a->nclk = load_px_f16(d, b1, n1, b2, nin, lo, hi, sg, spk, agree, P, Q, sc, px);
+        a->nclk = load_px_f16(d, b1, n1, b2, nin, lo, hi, sg, spk, agree, P, Q, sc, px, mk);
     else
 #endif
     {
@@ -171,6 +231,17 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
             nclk += click;
         }
         a->nclk = nclk;
+        if (mk && nin > 10) {            /* as in load_px_f16: median luma, unfiltered chroma band */
+            float *mm = sc->raw3;
+            MEDIAN_LINE(float, x, x2, mm, nin, mk);
+            for (int i = 0; i < 3; i++) { x[i] = x2[i]; x[nin - 1 - i] = x2[nin - 1 - i]; }
+            for (int i = 3; i < nin - 3; i++) {
+                float acc = mm[i];
+                for (int k = 0; k < 7; k++) acc += d->cbp[k] * (x2[i + k - 3] - mm[i + k - 3]);
+                x[i] = acc;
+            }
+            x2 = x;                      /* the interpolation below reads x2 */
+        }
 
         /* low-pass interpolation onto the pixel grid (32.32 fixed-point position) */
         int j = 0;

@@ -748,6 +748,9 @@ static u8  g_cvbs_mem[CVBS_STATE_BYTES] __attribute__((aligned(64)));
 static int g_cv_inited;
 static u32 g_cv_fs;
 static int g_sat_pct = 60;            /* analog.cmd set-sat: colour saturation, % of the standard level */
+/* analog.cmd "set-clickmed off|3|5|auto [t3 t5]": decoder FM click filter (cvbs_cfg_t.click_med). Auto switches to
+ * a median of 3 / 5 samples above t3 / t5 clicks per 10000 samples (weak signal: ~+2.5-3 dB offline). */
+static int g_click_med = 0, g_cm_t3 = 30, g_cm_t5 = 100;
 static int g_fp16_on = 1;             /* analog.cmd set-fp16 0|1: half-precision decode where the CPU has it (A/B) */
 static int g_ntsc_vflip = 1;          /* analog.cmd set-ntsc-vflip: NTSC V axis sign, 1 = SMPTE 170M */
 static int g_aspect_16_9  = 0;        /* 0 = 4:3 native FPV (480x360), 1 = 16:9 widescreen (640x360) */
@@ -2646,6 +2649,21 @@ static s32 n3_ch0_spi_read(int fd, u32 reg)
     return (rc == 0 && rsp.len >= 4u) ? (s32)(v & 0xffu) : -1;
 }
 
+/** CH0 r7c is its register page. The gain (r21..r2d) is on page 0, but some sessions leave r7c = 0x08 (seen
+ *  2026-12-13: page 0 then reads r25/r2d = 0x48/0x47 while page 8 reads all zero, which looked like "CH0 not
+ *  programmed"). Selects page 0 and returns the previous page (restore with n3_ch0_page_restore), or -1. */
+static s32 n3_ch0_page0(int fd)
+{
+    const s32 pg = n3_ch0_spi_read(fd, 0x7cu);
+    if (pg > 0) n3_ch0_spi_write(fd, 0x7cu, 0u);
+    return pg;
+}
+
+static void n3_ch0_page_restore(int fd, s32 pg)
+{
+    if (pg > 0) n3_ch0_spi_write(fd, 0x7cu, (u32)pg);
+}
+
 /** Retries left for the CH0 gain after a tune (CH0 still unprogrammed), and when the last one ran. */
 static u32 g_ch0_retry = 0u;
 static u64 g_ch0_try_us = 0ULL;
@@ -2659,10 +2677,14 @@ static void n3_ch0_gain_apply(int fd)
 {
     g_ch0_retry = 0u;
     if (fd < 0 || !g_n3_0900 || g_ch0_gain == 0u) return;
+    const s32 pg = n3_ch0_page0(fd);
     const s32 cur = n3_ch0_spi_read(fd, 0x25u);
-    char b[96], *p = b;
-    p = buf_str(p, "[ch0gain] r25 ");
+    char b[112], *p = b;
+    p = buf_str(p, "[ch0gain] ");
+    if (pg > 0) { p = buf_str(p, "page "); p = buf_hex16(p, (u32)pg); p = buf_str(p, "->0 "); }
+    p = buf_str(p, "r25 ");
     if (cur < 0 || cur == 0) {   /* CH0 not answering (reads 0): do not write blind, try again later */
+        n3_ch0_page_restore(fd, pg);
         p = buf_str(p, "unreadable, retrying every 3 s\n"); *p = 0; out_str(b);
         g_ch0_retry = CH0_RETRY_N;
         g_ch0_try_us = now_us();
@@ -2674,6 +2696,7 @@ static void n3_ch0_gain_apply(int fd)
         n3_ch0_spi_write(fd, 0x2du, g_ch0_gain & 0xffu);
     }
     const s32 a = n3_ch0_spi_read(fd, 0x25u), c = n3_ch0_spi_read(fd, 0x2du);
+    n3_ch0_page_restore(fd, pg);
     p = buf_str(p, " -> r25/r2d ");
     p = buf_hex16(p, (u32)(a < 0 ? 0xffff : a)); p = buf_str(p, "/");
     p = buf_hex16(p, (u32)(c < 0 ? 0xffff : c)); p = buf_str(p, "\n"); *p = 0;
@@ -2688,7 +2711,9 @@ static void n3_ch0_gain_retry(int fd)
     if (t - g_ch0_try_us < CH0_RETRY_US) return;
     g_ch0_try_us = t;
     const u32 left = g_ch0_retry - 1u;
+    const s32 pg = n3_ch0_page0(fd);
     const s32 cur = n3_ch0_spi_read(fd, 0x25u);
+    n3_ch0_page_restore(fd, pg);
     if (cur > 0) {
         n3_ch0_gain_apply(fd);           /* programmed now: set and log (clears the retry) */
     } else {
@@ -3085,6 +3110,9 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.no_tnr     = 0;
     c.sat_pct    = g_sat_pct;
     c.fp16       = g_fp16_on && cpu_has_fp16();
+    c.click_med  = g_click_med;
+    c.cm_t3      = g_cm_t3;
+    c.cm_t5      = g_cm_t5;
     if (reset_demod || !g_cv_inited || g_cv_fs != want_fs) {
         cvbs_init(g_cv, &c);
         g_cv_inited = 1;
@@ -4207,6 +4235,31 @@ int c_main(int argc, char **argv)
                             g_ntsc_vflip = parse_dec(line + 15) ? 1 : 0;
                         } else if (starts_with(line, "set-fp16 ")) {
                             g_fp16_on = parse_dec(line + 9) ? 1 : 0;
+                        } else if (starts_with(line, "set-clickmed ")) {
+                            const char *cp = line + 13;
+                            if (starts_with(cp, "off"))       g_click_med = 0;
+                            else if (starts_with(cp, "auto")) {
+                                g_click_med = -1;
+                                cp += 4;
+                                while (*cp == ' ') cp++;
+                                if (*cp >= '0' && *cp <= '9') {
+                                    g_cm_t3 = parse_dec(cp);
+                                    while (*cp >= '0' && *cp <= '9') cp++;
+                                    while (*cp == ' ') cp++;
+                                    if (*cp >= '0' && *cp <= '9') g_cm_t5 = parse_dec(cp);
+                                }
+                            } else {
+                                s32 m = parse_dec(cp);
+                                g_click_med = (m == 3 || m == 5) ? m : 0;
+                            }
+                            char cb[96], *q = cb;
+                            q = buf_str(q, "[clickmed] mode=");
+                            if (g_click_med < 0) q = buf_str(q, "auto");
+                            else q = buf_u64(q, (u64)g_click_med);
+                            q = buf_str(q, " t3="); q = buf_u64(q, (u64)g_cm_t3);
+                            q = buf_str(q, " t5="); q = buf_u64(q, (u64)g_cm_t5);
+                            q = buf_str(q, "\n"); *q = 0;
+                            out_str(cb);
                         } else if (starts_with(line, "set-sat ")) {
                             s32 sp = parse_dec(line + 8);
                             g_sat_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;

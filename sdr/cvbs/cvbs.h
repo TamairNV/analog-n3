@@ -61,6 +61,10 @@ typedef struct {
     int      no_tnr;           /* 1: no temporal noise reduction (default 0 = on) */
     int      sat_pct;          /* colour saturation, % of the standard (burst-referenced) level; 0 = 60 */
     int      fp16;             /* 1: render in half precision (AArch64 FEAT_FP16 only: check HWCAP_ASIMDHP) */
+    /** FM click filter on the line input (weak-signal range): 0 = lone-click removal only (as before),
+     *  3 / 5 = median of 3 / 5 samples instead, -1 = auto by the click rate (cm_t3 / cm_t5). */
+    int      click_med;
+    int      cm_t3, cm_t5;     /* auto thresholds: click rate x 10000 above which median 3 / median 5 is used */
 } cvbs_cfg_t;
 
 typedef struct {

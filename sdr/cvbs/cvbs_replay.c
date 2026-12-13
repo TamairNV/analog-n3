@@ -62,9 +62,10 @@ static double now_s(void) { struct timespec t; clock_gettime(g_wall ? CLOCK_MONO
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) { fprintf(stderr, "usage: %s in.bbd outdir [-n N] [-s first] [-d deint] [-m] [-t] [-D] [-H] [-S sat%] [-f fs_hz]\n", argv[0]); return 1; }
+    if (argc < 3) { fprintf(stderr, "usage: %s in.bbd outdir [-n N] [-s first] [-d deint] [-m] [-t] [-D] [-H] [-S sat%%] [-f fs_hz] [-M 0|3|5|-1] [-T t3 t5]\n", argv[0]); return 1; }
     unsigned fs_hz = 15360000u;   /* -f: input rate (N3 AP path: 10240000) */
     int nwrite = 8, first = 0, deint = 0, mono = 0, deadline = 0, no_tnr = 0, sat = 0, fp16 = 0;   /* -D: close a field early while the head is in a hole, as the daemon's deadline does */
+    int click_med = 0, cm_t3 = 30, cm_t5 = 100;   /* -M / -T: FM click filter (cvbs_cfg_t.click_med) */
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "-n") && i + 1 < argc) nwrite = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) first = atoi(argv[++i]);
@@ -76,6 +77,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-f") && i + 1 < argc) fs_hz = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "-t")) g_wall = 1;
         else if (!strcmp(argv[i], "-D")) deadline = 1;
+        else if (!strcmp(argv[i], "-M") && i + 1 < argc) click_med = atoi(argv[++i]);   /* 0, 3, 5, -1 = auto */
+        else if (!strcmp(argv[i], "-T") && i + 2 < argc) { cm_t3 = atoi(argv[++i]); cm_t5 = atoi(argv[++i]); }
     }
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 1; }
@@ -109,6 +112,9 @@ int main(int argc, char **argv)
     cfg.no_tnr = no_tnr;
     cfg.fp16 = fp16;
     cfg.sat_pct = sat;
+    cfg.click_med = click_med;
+    cfg.cm_t3 = cm_t3;
+    cfg.cm_t5 = cm_t5;
     cvbs_init(d, &cfg);
     static uint32_t frame[640 * 576];
     cvbs_span_t vh[32];
@@ -180,6 +186,7 @@ int main(int argc, char **argv)
     printf("== %d fields in %.2f s of signal; decode %.1f ms total, %.2f ms/field; strips %u concealed rows %u (%.1f%%) cuts %u reacq %u slips %u weak %u late %u vfix %u\n",
            fields, len / 15.36e6, tdec * 1e3, fields ? tdec * 1e3 / fields : 0.0, st->strips, st->rows_concealed,
            fields ? 100.0 * st->rows_concealed / (fields * 240.0) : 0.0, st->cuts, st->reacq, st->slips, st->weak, st->late, st->vsync_fix);
+    printf("== click_rate %.4f (perf clk=%u)\n", st->click_rate, (unsigned)(st->click_rate * 1000.0f));
 #ifdef CVBS_PROF
     printf("== prof ms/field: vsync %.3f measure %.3f fit %.3f load %.3f render %.3f conceal %.3f\n",
            cvbs_prof[0] * 1e3 / fields, cvbs_prof[1] * 1e3 / fields, cvbs_prof[2] * 1e3 / fields,

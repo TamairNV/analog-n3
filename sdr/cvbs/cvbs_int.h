@@ -42,8 +42,8 @@ typedef struct {
 } cvbs_aline_t;
 
 typedef struct {                     /* per-slice line scratch */
-    float   raw[LRAW], raw2[LRAW];
-    uint16_t hraw[LRAW + 8], hraw2[LRAW + 8];   /* half-precision input (cfg.fp16 load path) */
+    float   raw[LRAW], raw2[LRAW], raw3[LRAW];   /* raw3: median of raw (cfg.click_med) */
+    uint16_t hraw[LRAW + 8], hraw2[LRAW + 8], hraw3[LRAW + 8];   /* half-precision input (cfg.fp16 load path) */
 } cvbs_scr_t;
 
 typedef struct { float rre, rim, gu, gv; int color; } cvbs_rowc_t;
@@ -86,6 +86,7 @@ struct cvbs {
     float   sinc[SP][ST];             /* input -> pixel grid: low-pass interpolator */
     uint16_t sinch[SP][ST];           /* the same in IEEE half precision (cfg.fp16 load path) */
     float   bp[3];                    /* chroma band-pass on the pixel grid: centre, +-1, +-2 */
+    float   cbp[7];                   /* click filter: chroma band-pass on the input grid (fsc +- 1 MHz, 7 taps) */
     float   mk[4];                    /* comb match: subcarrier notch, then 3-px mean (7 taps: centre .. +-3) */
     float   lo_c[PX_N], lo_s[PX_N];   /* cos / sin (dth * x), x = j - PXO: carrier phase past pixel 0 */
     double  pp, th0, dth, lo_gb;      /* pixel pitch (samples); carrier phase of pixel 0 past the H edge; per pixel;
