@@ -381,6 +381,7 @@ cmd_setup() {
     lk_send_cmd "mc 0x61128000 0x51000 $copy_hex" 250000 >/dev/null
     lk_send_cmd "mw $OMC_SLOT 0x00051001" 200000 >/dev/null
 
+    if [ "${ODJI_PEEK:-0}" != "1" ]; then
     # Expand L1C calibrated Band 4 in volatile RAM to 5470.5-5969.5 MHz (RX only)
     popup_set "SETUP" "80" "SETTING UP ANALOG RF..." "EXPANDING 5.8 GHZ ANALOG RX BAND"
     pre_l1c="$(lk_send_cmd "dw $L1C_CHECK_ADDR 4" 250000)"
@@ -473,6 +474,11 @@ cmd_setup() {
         log_msg "L1C Band 4 expanded to 5470.5-5969.5 MHz"
     else
         log_msg "warning: L1C check mismatch at $L1C_CHECK_ADDR ($pre_l1c), continuing"
+    fi
+    else
+        # ODJI_PEEK=1: hook only (read access through iface 10), stock band tables and search, so the
+        # DJI digital link keeps working for read-only comparisons. RAM only, undone by a revert.
+        log_msg "peek: hook loaded, L1C band expansion and search-hold skipped (digital stays stock)"
     fi
 
     # Redirect data-partition tbb entries to stock AP boot path 0x6110bcd4

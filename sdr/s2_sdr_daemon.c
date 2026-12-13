@@ -2612,6 +2612,65 @@ static void seize_apply(int fd, u32 cur, u32 nf)
     }
 }
 
+/** N3 CH0 RFIC gain (feeds ANT2/ANT3): r25 << 8 | r2d. The stock tune leaves 0x48/0x47 (rf_nvram gain table
+ *  index 20, coarse 2); 0x28/0x27 (coarse 1) gave ~+16 dB signal with the noise floor unchanged and a much
+ *  longer range (flights 2026-12-12/13, re/gain/REPORT.md). 0 = leave stock. "set-ch0gain stock|<hex>". */
+static u32 g_ch0_gain = 0x2827u;
+#define N3_CH0_SPI 0x52008800u
+#define N3_CH0_TRG 0x00a42001u
+
+/** One CH0 SPI register write, the sequence the hook's g3_rfic_spi_write uses. */
+static int n3_ch0_spi_write(int fd, u32 reg, u32 val)
+{
+    struct odji_rsp rsp;
+    u32 rb = 0u;
+    const u32 w[4][2] = { { N3_CH0_SPI + 0x10u, 0x780u }, { N3_CH0_SPI + 0x14u, ((reg & 0x7fu) << 8) | (val & 0xffu) },
+                          { N3_CH0_SPI + 0x1cu, N3_CH0_TRG }, { N3_CH0_SPI + 0x50u, 2u } };
+    for (int i = 0; i < 4; i++)
+        if (s2_cmd(fd, CMD_W32, w[i][0], w[i][1], 0, 0, &rsp, &rb, 4u, 2000) != 0) return -1;
+    return 0;
+}
+
+/** One CH0 SPI register read; returns the low byte, or -1. */
+static s32 n3_ch0_spi_read(int fd, u32 reg)
+{
+    struct odji_rsp rsp;
+    u32 rb = 0u, v = 0u;
+    const u32 w[3][2] = { { N3_CH0_SPI + 0x10u, 0x00c00781u }, { N3_CH0_SPI + 0x14u, 0x8000u | ((reg & 0x7fu) << 8) },
+                          { N3_CH0_SPI + 0x1cu, N3_CH0_TRG } };
+    for (int i = 0; i < 3; i++)
+        if (s2_cmd(fd, CMD_W32, w[i][0], w[i][1], 0, 0, &rsp, &rb, 4u, 2000) != 0) return -1;
+    int rc = s2_cmd(fd, CMD_R32, N3_CH0_SPI + 0x18u, 1u, 0, 0, &rsp, &v, 4u, 1000);
+    s2_cmd(fd, CMD_W32, N3_CH0_SPI + 0x50u, 4u, 0, 0, &rsp, &rb, 4u, 2000);
+    s2_cmd(fd, CMD_W32, N3_CH0_SPI + 0x10u, 0x780u, 0, 0, &rsp, &rb, 4u, 2000);
+    return (rc == 0 && rsp.len >= 4u) ? (s32)(v & 0xffu) : -1;
+}
+
+/** After each N3 tune: CH0 gain to g_ch0_gain (the tune re-programs it to stock). Only on N3 0900, only
+ *  while CH0 reads back sane (r25 one of the known table values), and logged. */
+static void n3_ch0_gain_apply(int fd)
+{
+    if (fd < 0 || !g_n3_0900 || g_ch0_gain == 0u) return;
+    const s32 cur = n3_ch0_spi_read(fd, 0x25u);
+    char b[96], *p = b;
+    p = buf_str(p, "[ch0gain] r25 ");
+    if (cur < 0 || cur == 0) {   /* CH0 not answering (reads 0): do not write blind */
+        p = buf_str(p, "unreadable, left alone\n"); *p = 0; out_str(b);
+        return;
+    }
+    p = buf_hex16(p, (u32)cur);
+    if ((u32)cur != (g_ch0_gain >> 8)) {
+        n3_ch0_spi_write(fd, 0x25u, g_ch0_gain >> 8);
+        n3_ch0_spi_write(fd, 0x2du, g_ch0_gain & 0xffu);
+    }
+    const s32 a = n3_ch0_spi_read(fd, 0x25u), c = n3_ch0_spi_read(fd, 0x2du);
+    p = buf_str(p, " -> r25/r2d ");
+    p = buf_hex16(p, (u32)(a < 0 ? 0xffff : a)); p = buf_str(p, "/");
+    p = buf_hex16(p, (u32)(c < 0 ? 0xffff : c)); p = buf_str(p, "\n"); *p = 0;
+    out_str(b);
+}
+
+
 /**
  * Resets the radio to stock so the next tune works again: closes the link and reverts. The caller (fresh
  * set-mode path or the fd < 0 recovery loop) then runs the setup and tunes.
@@ -3809,6 +3868,7 @@ int c_main(int argc, char **argv)
                                         }
                                         last_tuned_nf = nf;
                                         if (trc == 0) seize_apply(fd, tres[0], nf);
+                                        n3_ch0_gain_apply(fd);
                                         if (trc != 0) {
                                             /* Not sent (s2_cmd first reads a queued epoch; that read
                                              * failed): the link state is unknown. Recovery re-opens
@@ -3922,6 +3982,7 @@ int c_main(int argc, char **argv)
                                     s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
                                     last_tuned_nf = nf;
                                     seize_apply(fd, tres[0], nf);
+                                    n3_ch0_gain_apply(fd);
                                     dup_streak = 0u;
                                     dup_fix_tries = 0u;
                                     g_dual_fallback = g_dual_crashed;
@@ -4148,6 +4209,11 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "failstream ")) {
                             s32 nf2 = parse_dec(line + 11);
                             g_fail_stream = (nf2 > 0 && nf2 < 100) ? (u32)nf2 : 0u;
+                        } else if (starts_with(line, "set-ch0gain ")) {
+                            /* "set-ch0gain stock" (0x48/0x47, as tuned) or "set-ch0gain 2827" (r25 r2d, hex) */
+                            const char *ap = line + 12;
+                            g_ch0_gain = starts_with(ap, "stock") ? 0x4847u : (parse_hex(ap) & 0xffffu);
+                            if (cur_mode == 1) n3_ch0_gain_apply(fd);
                         } else if (starts_with(line, "w32 ")) {
                             /* Debug: "w32 <hexaddr> <hexval>" (live radio patch experiments) */
                             const char *ap = line + 4;
@@ -4469,6 +4535,7 @@ int c_main(int argc, char **argv)
                             if (s2_cmd(fd, CMD_R32, 0x71238dacu, 1u, 0, 0, &rsp, &cnf, 4u, 500) == 0 &&
                                 rsp.len >= 4u && (cnf >> 16) == last_tuned_nf) {
                                 seize_apply(fd, last_tuned_nf, last_tuned_nf);
+                                n3_ch0_gain_apply(fd);
                             }
                         }
                     }
@@ -4602,6 +4669,7 @@ int c_main(int argc, char **argv)
                         }
                         last_tuned_nf = nf;
                         seize_apply(fd, tres[0], nf);
+                        n3_ch0_gain_apply(fd);
                     }
                     dup_streak = 0u;
                     dup_fix_tries = 0u; /* g_dual_fallback stays: recovery must not re-enter DUAL */
