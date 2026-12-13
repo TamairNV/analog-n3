@@ -2618,7 +2618,38 @@ static void seize_apply(int fd, u32 cur, u32 nf)
 /** N3 CH0 RFIC gain (feeds ANT2/ANT3): r25 << 8 | r2d. The stock tune leaves 0x48/0x47 (rf_nvram gain table
  *  index 20, coarse 2); 0x28/0x27 (coarse 1) gave ~+16 dB signal with the noise floor unchanged and a much
  *  longer range (flights 2026-12-12/13, re/gain/REPORT.md). 0 = leave stock. "set-ch0gain stock|<hex>". */
-static u32 g_ch0_gain = 0x2827u;
+static u32 g_ch0_gain = 0x1211u;   /* idx 4: +1.5 dB over idx 8 at weak signal; the CH0 AGC backs off when strong */
+
+/** CH0 gain table (rf_nvram band 4, highest gain first): r25 for index i, r2d takes index i + 1.
+ *  Whoop-off floor vs gain (2026-12-13): flat ~2.5 counts (digital) down to idx 12 (0x0a), 4.1 at idx 8
+ *  (0x0e), 9.4 at idx 4, 23 at idx 0. Signal-to-noise at a fixed whoop: idx 17 (0x28) 32 dB, idx 8 46 dB,
+ *  idx 0 38 dB (overload). So idx 8 is the most sensitive; higher gain only overloads. */
+static const u8 N3_CH0_TAB[46] = {
+    0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10, 0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a, 0x09, 0x08, 0x07, 0x06,
+    0x28, 0x27, 0x26, 0x48, 0x47, 0x46, 0x45, 0x44, 0x43, 0x6b, 0x6a, 0x69, 0x68, 0x67, 0x66,
+    0x8b, 0x8a, 0x89, 0x88, 0x87, 0x86, 0x85, 0x84, 0x83, 0x82, 0x81, 0x80, 0x80, 0x08 };
+#define CH0_AGC_MAX_IDX 31        /* least gain the AGC uses (0x66, coarse 3) */
+/** CH0 AGC: on (default) it steps r25/r2d down the table when the stream peak nears overload (close range)
+ *  and back up to the g_ch0_gain index when the signal is weak. g_ch0_idx = current index, -1 = unknown. */
+/** Retries left for the CH0 gain after a tune (CH0 still unprogrammed), and when the last one ran. */
+static u32 g_ch0_retry = 0u;
+static u64 g_ch0_try_us = 0ULL;
+#define CH0_RETRY_N  20u          /* every 3 s: up to a minute per tune */
+#define CH0_RETRY_US 3000000ULL
+static int g_ch0_inline = 1;           /* AGC steps ride on the next stream command (hook_n3_ch0agc) */
+static s32 g_ch0_page = -1;            /* CH0 r7c as found at the last gain apply */
+static u32 g_ch0_pending = 0u;         /* inline CH0 gain word for the next CMD_IQ_FIELD_FM, 0 = none */
+static int g_ch0_agc = 1;
+static int g_ch0_idx = -1, g_ch0_top = -1;
+static u32 g_ch0_hi = 0u, g_ch0_lo = 0u, g_ch0_hold = 0u;
+static u32 g_ch0_agc_pk_hi = 500u, g_ch0_agc_pk_lo = 180u;
+
+static int n3_ch0_tab_idx(u32 r25)
+{
+    for (int i = 0; i <= CH0_AGC_MAX_IDX; i++)
+        if (N3_CH0_TAB[i] == (r25 & 0xffu)) return i;
+    return -1;
+}
 #define N3_CH0_SPI 0x52008800u
 #define N3_CH0_TRG 0x00a42001u
 
@@ -2664,11 +2695,53 @@ static void n3_ch0_page_restore(int fd, s32 pg)
     if (pg > 0) n3_ch0_spi_write(fd, 0x7cu, (u32)pg);
 }
 
-/** Retries left for the CH0 gain after a tune (CH0 still unprogrammed), and when the last one ran. */
-static u32 g_ch0_retry = 0u;
-static u64 g_ch0_try_us = 0ULL;
-#define CH0_RETRY_N  20u          /* every 3 s: up to a minute per tune */
-#define CH0_RETRY_US 3000000ULL
+/** Sets CH0 r25/r2d to table index i (page 0, page restored), no readback. */
+static void n3_ch0_set_idx(int fd, int i)
+{
+    const s32 pg = n3_ch0_page0(fd);
+    n3_ch0_spi_write(fd, 0x25u, N3_CH0_TAB[i]);
+    n3_ch0_spi_write(fd, 0x2du, N3_CH0_TAB[i + 1]);
+    n3_ch0_page_restore(fd, pg);
+    g_ch0_idx = i;
+}
+
+/** CH0 AGC, once per stream epoch with the epoch's I/Q peak: down 1 step after 2 epochs above pk_hi, down 3
+ *  at once above 2 x pk_hi (overload), up 1 step after 4 epochs below pk_lo, never above g_ch0_top. */
+static void n3_ch0_agc(int fd, u32 pk)
+{
+    if (!g_ch0_agc || g_ch0_idx < 0 || g_ch0_top < 0 || g_ch0_retry != 0u) return;
+    if (g_ch0_hold) { g_ch0_hold--; return; }   /* the last step lands one epoch later: skip its stale peaks */
+    int ni = g_ch0_idx;
+    if (pk >= 2u * g_ch0_agc_pk_hi) {
+        ni += 3; g_ch0_hi = g_ch0_lo = 0u;
+    } else if (pk >= g_ch0_agc_pk_hi) {
+        g_ch0_lo = 0u;
+        if (++g_ch0_hi >= 2u) { ni += 1; g_ch0_hi = 0u; }
+    } else if (pk < g_ch0_agc_pk_lo) {
+        g_ch0_hi = 0u;
+        if (++g_ch0_lo >= 4u) { ni -= 1; g_ch0_lo = 0u; }
+    } else {
+        g_ch0_hi = g_ch0_lo = 0u;
+    }
+    if (ni > CH0_AGC_MAX_IDX) ni = CH0_AGC_MAX_IDX;
+    if (ni < g_ch0_top) ni = g_ch0_top;
+    if (ni == g_ch0_idx) return;
+    const u64 t0 = now_us();
+    const int from = g_ch0_idx;
+    if (g_ch0_inline && g_ch0_page >= 0) {     /* applied by the hook at the next epoch start: no USB stall */
+        g_ch0_pending = 0x20000000u | ((u32)g_ch0_page << 16) | ((u32)N3_CH0_TAB[ni] << 8) | N3_CH0_TAB[ni + 1];
+        g_ch0_idx = ni;
+    } else {
+        n3_ch0_set_idx(fd, ni);
+    }
+    g_ch0_hold = 2u;
+    char b[112], *p = b;
+    p = buf_str(p, "[ch0agc] idx "); p = buf_u64(p, (u64)from); p = buf_str(p, "->"); p = buf_u64(p, (u64)ni);
+    p = buf_str(p, " r25 "); p = buf_hex16(p, N3_CH0_TAB[ni]); p = buf_str(p, " pk "); p = buf_u64(p, pk);
+    p = buf_str(p, " us "); p = buf_u64(p, now_us() - t0); p = buf_str(p, "\n"); *p = 0;
+    out_str(b);
+}
+
 
 /** After each N3 tune: CH0 gain to g_ch0_gain (the tune re-programs it to stock). Only on N3 0900, only
  *  while CH0 reads back programmed (a fresh setup whose first tune did not lock leaves it all zero: then
@@ -2676,8 +2749,11 @@ static u64 g_ch0_try_us = 0ULL;
 static void n3_ch0_gain_apply(int fd)
 {
     g_ch0_retry = 0u;
+    g_ch0_idx = -1;
     if (fd < 0 || !g_n3_0900 || g_ch0_gain == 0u) return;
     const s32 pg = n3_ch0_page0(fd);
+    g_ch0_page = pg;
+    g_ch0_pending = 0u;
     const s32 cur = n3_ch0_spi_read(fd, 0x25u);
     char b[112], *p = b;
     p = buf_str(p, "[ch0gain] ");
@@ -2697,6 +2773,9 @@ static void n3_ch0_gain_apply(int fd)
     }
     const s32 a = n3_ch0_spi_read(fd, 0x25u), c = n3_ch0_spi_read(fd, 0x2du);
     n3_ch0_page_restore(fd, pg);
+    g_ch0_top = n3_ch0_tab_idx(g_ch0_gain >> 8);
+    g_ch0_idx = (a >= 0 && (u32)a == (g_ch0_gain >> 8)) ? g_ch0_top : -1;
+    g_ch0_hi = g_ch0_lo = 0u;
     p = buf_str(p, " -> r25/r2d ");
     p = buf_hex16(p, (u32)(a < 0 ? 0xffff : a)); p = buf_str(p, "/");
     p = buf_hex16(p, (u32)(c < 0 ? 0xffff : c)); p = buf_str(p, "\n"); *p = 0;
@@ -4294,6 +4373,25 @@ int c_main(int argc, char **argv)
                             const char *ap = line + 12;
                             g_ch0_gain = starts_with(ap, "stock") ? 0x4847u : (parse_hex(ap) & 0xffffu);
                             if (cur_mode == 1) n3_ch0_gain_apply(fd);
+                        } else if (starts_with(line, "set-ch0agc ")) {
+                            /* "set-ch0agc on|off [pk_hi pk_lo]" (decimal) */
+                            const char *ap = line + 11;
+                            g_ch0_agc = starts_with(ap, "on") ? 1 : 0;
+                            while (*ap && *ap != ' ') ap++;
+                            while (*ap == ' ') ap++;
+                            if (*ap) {
+                                s32 h = parse_dec(ap);
+                                while (*ap && *ap != ' ') ap++;
+                                while (*ap == ' ') ap++;
+                                s32 l = *ap ? parse_dec(ap) : -1;
+                                if (h > 0 && l > 0 && l < h) { g_ch0_agc_pk_hi = (u32)h; g_ch0_agc_pk_lo = (u32)l; }
+                            }
+                            if (!g_ch0_agc && g_ch0_top >= 0 && cur_mode == 1 && fd >= 0) n3_ch0_set_idx(fd, g_ch0_top);
+                            char b[96], *q = b;
+                            q = buf_str(q, "[ch0agc] "); q = buf_str(q, g_ch0_agc ? "on" : "off");
+                            q = buf_str(q, " hi "); q = buf_u64(q, g_ch0_agc_pk_hi);
+                            q = buf_str(q, " lo "); q = buf_u64(q, g_ch0_agc_pk_lo); q = buf_str(q, "\n"); *q = 0;
+                            out_str(b);
                         } else if (starts_with(line, "w32 ")) {
                             /* Debug: "w32 <hexaddr> <hexval>" (live radio patch experiments) */
                             const char *ap = line + 4;
@@ -4560,11 +4658,14 @@ int c_main(int argc, char **argv)
 
                 u64 t_u0 = now_us();
                 if (g_fail_stream) { g_fail_stream--; spec_fail = 1; STREAM_FAIL(9u, 0); }
-                const u32 gain_a2 = (g_gain_pending >= 0) ? (0x40000000u | (u32)g_gain_pending) : 0u;
+                u32 gain_a2 = (g_gain_pending >= 0) ? (0x40000000u | (u32)g_gain_pending) : 0u;
+                const u32 ch0_a2 = (!gain_a2) ? g_ch0_pending : 0u;
+                if (ch0_a2) gain_a2 = ch0_a2;
                 if (!spec_fail &&
                     s2_cmd_stream_to_ring(fd, CMD_IQ_FIELD_FM, epoch_bytes, asel, gain_a2, fm_flags,
                                           &rsp, 3000) == 0) {
                     if (gain_a2 && g_gain_pending == (s32)(gain_a2 & 0xffu)) g_gain_pending = -1;
+                    if (ch0_a2 && g_ch0_pending == ch0_a2) g_ch0_pending = 0u;
                     dead_streak = 0u;
                     u64 usb_dt_ms = (now_us() - t_u0) / 1000ULL;
                     __atomic_store_n(&g_bb_usb_ms, (u32)usb_dt_ms, __ATOMIC_RELAXED);
@@ -4621,6 +4722,7 @@ int c_main(int argc, char **argv)
                         }
                     }
 
+                    if (g_n3_0900) n3_ch0_agc(fd, cur_pk_iq);
                     if (g_rf_gain_mode == 0 && !g_n3_0900) { /* N3 0900: no AUTO steps (see seize_apply) */
                         u32 up_thr = (g_rf_gain_idx == 12) ? 95u :
                                      ((g_rf_gain_idx == 4) ? 85u : ((g_rf_gain_idx < 4) ? 115u : 175u));

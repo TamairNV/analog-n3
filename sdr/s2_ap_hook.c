@@ -2101,6 +2101,15 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     /* Inline RX gain (daemon set-inlinegain 1): a2 = 0x40000000 | gain idx (0..13). Applied here, at the
      * epoch start, so a gain step costs no extra USB command between epochs (that round trip waited for
      * the TX ring to drain and overran the 10 ms DMA ring: a burst of holes and a ~1 s stutter). */
+    /* Inline CH0 gain (N3 ANT2/ANT3, daemon CH0 AGC): a2 = 0x20000000 | page << 16 | r25 << 8 | r2d. CH0 page 0
+     * holds the gain; the page register (r7c) is restored to the daemon's value afterwards. */
+    if ((bw_code & 0x60000000u) == 0x20000000u) {
+        g3_rfic_spi_write(0u, 0x7cu, 0x00u);
+        g3_rfic_spi_write(0u, 0x25u, (bw_code >> 8) & 0xffu);
+        g3_rfic_spi_write(0u, 0x2du, bw_code & 0xffu);
+        g3_rfic_spi_write(0u, 0x7cu, (bw_code >> 16) & 0xffu);
+        bw_code = 0u;
+    }
     if (bw_code & 0x40000000u) {
         uint32_t gres[4];
         (void)g3_set_rx_gain(bw_code & 0xffu, 0u, gres);
