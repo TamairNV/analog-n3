@@ -2646,16 +2646,26 @@ static s32 n3_ch0_spi_read(int fd, u32 reg)
     return (rc == 0 && rsp.len >= 4u) ? (s32)(v & 0xffu) : -1;
 }
 
+/** Retries left for the CH0 gain after a tune (CH0 still unprogrammed), and when the last one ran. */
+static u32 g_ch0_retry = 0u;
+static u64 g_ch0_try_us = 0ULL;
+#define CH0_RETRY_N  20u          /* every 3 s: up to a minute per tune */
+#define CH0_RETRY_US 3000000ULL
+
 /** After each N3 tune: CH0 gain to g_ch0_gain (the tune re-programs it to stock). Only on N3 0900, only
- *  while CH0 reads back sane (r25 one of the known table values), and logged. */
+ *  while CH0 reads back programmed (a fresh setup whose first tune did not lock leaves it all zero: then
+ *  it is retried from the stream loop, see n3_ch0_gain_retry), and logged. */
 static void n3_ch0_gain_apply(int fd)
 {
+    g_ch0_retry = 0u;
     if (fd < 0 || !g_n3_0900 || g_ch0_gain == 0u) return;
     const s32 cur = n3_ch0_spi_read(fd, 0x25u);
     char b[96], *p = b;
     p = buf_str(p, "[ch0gain] r25 ");
-    if (cur < 0 || cur == 0) {   /* CH0 not answering (reads 0): do not write blind */
-        p = buf_str(p, "unreadable, left alone\n"); *p = 0; out_str(b);
+    if (cur < 0 || cur == 0) {   /* CH0 not answering (reads 0): do not write blind, try again later */
+        p = buf_str(p, "unreadable, retrying every 3 s\n"); *p = 0; out_str(b);
+        g_ch0_retry = CH0_RETRY_N;
+        g_ch0_try_us = now_us();
         return;
     }
     p = buf_hex16(p, (u32)cur);
@@ -2668,6 +2678,23 @@ static void n3_ch0_gain_apply(int fd)
     p = buf_hex16(p, (u32)(a < 0 ? 0xffff : a)); p = buf_str(p, "/");
     p = buf_hex16(p, (u32)(c < 0 ? 0xffff : c)); p = buf_str(p, "\n"); *p = 0;
     out_str(b);
+}
+
+/** From the analog stream loop: one quiet CH0 retry every CH0_RETRY_US while one is pending. */
+static void n3_ch0_gain_retry(int fd)
+{
+    if (g_ch0_retry == 0u || fd < 0) return;
+    const u64 t = now_us();
+    if (t - g_ch0_try_us < CH0_RETRY_US) return;
+    g_ch0_try_us = t;
+    const u32 left = g_ch0_retry - 1u;
+    const s32 cur = n3_ch0_spi_read(fd, 0x25u);
+    if (cur > 0) {
+        n3_ch0_gain_apply(fd);           /* programmed now: set and log (clears the retry) */
+    } else {
+        g_ch0_retry = left;
+        if (left == 0u) out_str("[ch0gain] CH0 never programmed, stock gain kept until the next tune\n");
+    }
 }
 
 
@@ -4313,6 +4340,7 @@ int c_main(int argc, char **argv)
          * directly into our 1 MiB lock-free circular ring (g_bb_ring) with ZERO blocking FIFO!
          * Demod worker beam-races half-fields live (~10 ms PAL / ~8.3 ms NTSC) with <133 us wake! */
         if (cur_mode == 1 && fd >= 0) {
+            n3_ch0_gain_retry(fd);
             int is_probe = 0;
             u32 asel;
             const u32 sel_ant = (cur_ant >= 5u && g_dual_fallback) ? 0u : cur_ant;
