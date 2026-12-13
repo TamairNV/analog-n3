@@ -282,6 +282,49 @@ int main(int argc, char **argv)
     CHECK(t.border_w == 12 && t.shadow == 2 && t.radius == -1 && t.select_fill == 1,
           "theme style keys clamp");
 
+    /* ---- brutalist rendering (rail at depth 0, ANALOG category selected) ---- */
+    {
+        static const char *const brutal_json =
+            "{\"name\":\"Brutal\",\"text\":\"#FFFFFF\",\"data\":\"#FFFFFF\",\"accent\":\"#FFE600\","
+            "\"ground\":\"#0A0A0A\",\"quiet\":\"#A0A0A0\",\"border\":\"#FFFFFF\",\"line\":\"#3A3A3A\","
+            "\"bg_alpha\":255,\"radius\":0,\"border_w\":4,\"shadow\":1,\"select_fill\":1,\"header_fill\":1}";
+        static const char *const dark_json =
+            "{\"name\":\"DJI Dark\",\"text\":\"#FFFFFF\",\"data\":\"#7DE3FF\",\"accent\":\"#00D1C1\","
+            "\"ground\":\"#0E1014\",\"quiet\":\"#9AA7B4\",\"border\":\"#2FD3C8\",\"line\":\"#2A2F3A\","
+            "\"bg_alpha\":232}";
+        am_settings_t bs;
+        am_status_t bst;
+        am_ui_t bui;
+        am_settings_defaults(&bs);
+        am_status_defaults(&bst);
+        init_ui(&bui);
+        bui.depth = AM_DEPTH_RAIL;
+        bui.cat = 0;
+        am_rect_t rail = am_rail_rect(&bs);
+        size_t npx = (size_t)AM_FRAME_W * AM_FRAME_H;
+        uint32_t *fb = calloc(npx, sizeof(uint32_t));
+#define PX(x, y) fb[(long)(y) * AM_FRAME_W + (x)]
+
+        am_theme_parse(brutal_json, &t);
+        am_draw(fb, AM_FRAME_W, &t, &bs, &bst, &bui, NULL, 0);
+        CHECK(PX(rail.x, rail.y) == t.border, "brutal panel corner is square (border on the corner pixel)");
+        CHECK(PX(rail.x + 2, rail.y + rail.h / 2) == t.border, "brutal border is 4 px thick");
+        CHECK(PX(rail.x + rail.w + 4, rail.y + rail.h + 4) == 0xFF000000u,
+              "brutal hard shadow below-right of the panel");
+        CHECK(PX(rail.x + rail.w + 4, rail.y + 2) == 0, "brutal shadow is offset (no blur above it)");
+        CHECK(PX(rail.x + rail.w - 10, rail.y + 30) == t.text, "brutal header is a solid text-colour bar");
+        CHECK(PX(rail.x + 18, rail.y + 72 + 4) == t.accent, "brutal selected rail row is solid accent");
+
+        memset(fb, 0, npx * sizeof(uint32_t));
+        am_theme_parse(dark_json, &t);
+        am_draw(fb, AM_FRAME_W, &t, &bs, &bst, &bui, NULL, 0);
+        CHECK(PX(rail.x, rail.y) != t.border, "dji-dark corner still rounded");
+        CHECK(PX(rail.x + 18, rail.y + 72 + 4) != t.accent, "dji-dark selected row still a tint");
+#undef PX
+        free(fb);
+        CHECK(!strcmp(AM_DEFAULT_THEME, "brutal") && !strcmp(bs.theme, "brutal"), "default theme is brutal");
+    }
+
     /* ---- settings round-trip (Analog + QoL fields) ---- */
     am_settings_t s, s2;
     am_settings_defaults(&s);

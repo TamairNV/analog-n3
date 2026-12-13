@@ -74,7 +74,7 @@
 #define AM_BG_CONF      AM_DIR "/bg.conf"
 #define AM_BG_DIR       AM_DIR "/bg"
 #define AM_THEME_DIR    AM_DIR "/themes"
-#define AM_DEFAULT_THEME "dji-dark"
+#define AM_DEFAULT_THEME "brutal"
 #define AM_DEFAULT_BG   "analg3n_topo.jpg"
 #define AM_VERSION      ANALG3N_VERSION   /* single source: mods/analg3n_version.h */
 
@@ -269,8 +269,8 @@ static int am_tunable(int band, int ch)
 
 /* Available theme & wallpaper catalogs (populated at runtime or by tests) */
 static int  g_theme_count = 1;
-static char g_theme_names[16][64] = { "dji-dark" };
-static uint32_t g_theme_swatches[16] = { 0xFF00D1C1u };
+static char g_theme_names[16][64] = { AM_DEFAULT_THEME };
+static uint32_t g_theme_swatches[16] = { 0xFFFFE600u };
 
 static int  g_bg_count = 1;
 static char g_bg_names[AM_MAX_BGS][64] = { "stock" };
@@ -514,6 +514,25 @@ static const unsigned char *am_glyph(char ch)
 
 /* ------------------------------------------------------------ drawing --- */
 
+/** Style knobs of the theme being drawn; set once per frame by am_draw() so primitives need no theme argument. */
+static am_theme_t g_am_style = { .radius = -1, .border_w = 1 };
+
+/** Copies the style knobs of @p t for the primitives drawn this frame. */
+static void am_style_set(const am_theme_t *t) { g_am_style = *t; }
+
+/** Caps a corner radius to the theme's radius (-1 keeps the element's own radius). */
+static int am_style_r(int r) { return (g_am_style.radius >= 0 && r > g_am_style.radius) ? g_am_style.radius : r; }
+
+/** Text colour for titles drawn on a panel header (ground on a solid header bar). */
+static uint32_t am_hdr_text(const am_theme_t *t) { return t->header_fill ? t->ground : t->text; }
+
+/** Secondary text colour on a panel header. */
+static uint32_t am_hdr_quiet(const am_theme_t *t)
+{
+    return t->header_fill ? (0xFF000000u | ((t->ground & 0x00FEFEFEu) >> 1) | ((t->quiet & 0x00FEFEFEu) >> 1))
+                          : t->quiet;
+}
+
 static void am_rect(uint32_t *fb, int stride, int x, int y, int w, int h,
                     uint32_t c)
 {
@@ -580,6 +599,7 @@ static void am_round_blend_rect(uint32_t *fb, int stride, int x, int y, int w,
                                 int h, int r, uint32_t c, int a)
 {
     if (w <= 0 || h <= 0) return;
+    r = am_style_r(r);
     if (r < 0) r = 0;
     if (r > w / 2) r = w / 2;
     if (r > h / 2) r = h / 2;
@@ -602,6 +622,8 @@ static void am_round_blend_rect(uint32_t *fb, int stride, int x, int y, int w,
 
 static void am_shadow_rect(uint32_t *fb, int stride, int x, int y, int w, int h, int r)
 {
+    if (g_am_style.shadow == 2) return;
+    if (g_am_style.shadow == 1) { am_rect(fb, stride, x + 8, y + 8, w, h, 0xFF000000u); return; }
     am_round_blend_rect(fb, stride, x - 6, y - 2, w + 12, h + 10, r + 4, 0xFF000000u, 36);
     am_round_blend_rect(fb, stride, x - 3, y,     w + 6,  h + 6,  r + 2, 0xFF000000u, 54);
 }
@@ -610,6 +632,7 @@ static void am_round_frame_rect(uint32_t *fb, int stride, int x, int y, int w,
                                 int h, int r, int t, uint32_t c)
 {
     if (w <= 0 || h <= 0 || t <= 0) return;
+    r = am_style_r(r);
     if (r <= 1) { am_frame_rect(fb, stride, x, y, w, h, t, c); return; }
     if (r > w / 2) r = w / 2;
     if (r > h / 2) r = h / 2;
@@ -1721,12 +1744,15 @@ static void am_draw_glass_box(uint32_t *fb, int stride, am_rect_t r,
     uint32_t rim_hi   = am_mix_rgb(rim_col, 0xFFFFFFFFu, 52);
     am_shadow_rect(fb, stride, r.x, r.y, r.w, r.h, 10);
     am_round_blend_rect(fb, stride, r.x, r.y, r.w, r.h, 10, t->ground, alpha);
-    if (hdr_h > 0)
+    if (hdr_h > 0 && t->header_fill)
+        am_rect(fb, stride, r.x, r.y, r.w, hdr_h + 2, t->text);
+    else if (hdr_h > 0)
         am_round_blend_rect(fb, stride, r.x + 2, r.y + 2, r.w - 4, hdr_h, 8, hdr_tint,
                             am_clampi(alpha + 10, 0, 255));
-    am_round_frame_rect(fb, stride, r.x, r.y, r.w, r.h, 10, 1, rim_col);
-    am_blend_rect(fb, stride, r.x + 12, r.y + 1, r.w - 24, 1, rim_hi, 84);
-    if (hdr_h > 0)
+    am_round_frame_rect(fb, stride, r.x, r.y, r.w, r.h, 10, t->border_w, rim_col);
+    if (t->radius != 0)
+        am_blend_rect(fb, stride, r.x + 12, r.y + 1, r.w - 24, 1, rim_hi, 84);
+    if (hdr_h > 0 && !t->header_fill)
         am_blend_rect(fb, stride, r.x + 16, r.y + hdr_h + 2, r.w - 32, 1, t->line, 190);
 }
 
@@ -1738,9 +1764,9 @@ static void am_draw_channel_grid(uint32_t *fb, int stride, const am_theme_t *t,
     int alpha = am_clampi(t->bg_alpha + s->brightness, 150, 250);
     am_draw_glass_box(fb, stride, r, t, alpha, t->border, 58);
 
-    am_text(fb, stride, r.x + 24, r.y + 22, "CHANNEL GRID (11X8)", 2, t->text);
+    am_text(fb, stride, r.x + 24, r.y + 22, "CHANNEL GRID (11X8)", 2, am_hdr_text(t));
     const char *hint = "ARROWS MOVE   OK TUNE   BACK RETURN";
-    am_text(fb, stride, r.x + r.w - 24 - am_text_w(hint, 1), r.y + 26, hint, 1, t->quiet);
+    am_text(fb, stride, r.x + r.w - 24 - am_text_w(hint, 1), r.y + 26, hint, 1, am_hdr_quiet(t));
 
     for (int b = 0; b < 11; b++) {
         int ry = r.y + 78 + b * 44;
@@ -1753,7 +1779,9 @@ static void am_draw_channel_grid(uint32_t *fb, int stride, const am_theme_t *t,
             int sel = sel_b && (c == ui->chan_ch);
             int cur = (b == s->band && c == s->channel);
             int found = am_scan_found(st, b, c);
-            if (sel) {
+            if (sel && t->select_fill) {
+                am_rect(fb, stride, cr.x, cr.y, cr.w, cr.h, t->accent);
+            } else if (sel) {
                 am_round_blend_rect(fb, stride, cr.x, cr.y, cr.w, cr.h, 5, t->accent, 96);
                 am_round_frame_rect(fb, stride, cr.x, cr.y, cr.w, cr.h, 5, 2, t->accent);
             } else if (cur) {
@@ -1765,7 +1793,7 @@ static void am_draw_channel_grid(uint32_t *fb, int stride, const am_theme_t *t,
             char v[16];
             snprintf(v, sizeof v, "%d", AM_BAND_FREQ[b][c]);
             am_text(fb, stride, cr.x + (cr.w - am_text_w(v, 2)) / 2,
-                    cr.y + 11, v, 2, sel ? t->text : (cur ? t->accent : am_tunable(b, c) ? t->data : t->quiet));
+                    cr.y + 11, v, 2, sel ? (t->select_fill ? t->ground : t->text) : (cur ? t->accent : am_tunable(b, c) ? t->data : t->quiet));
             if (found)
                 am_rect(fb, stride, cr.x + 10, cr.y + cr.h - 4, cr.w - 20, 2, t->accent);
         }
@@ -1786,9 +1814,9 @@ static void am_draw_stats_card(uint32_t *fb, int stride, const am_theme_t *t,
     int alpha = am_clampi(t->bg_alpha + s->brightness, 150, 250);
     am_draw_glass_box(fb, stride, r, t, alpha, t->border, 58);
 
-    am_text(fb, stride, r.x + 24, r.y + 22, "AnalG3N LIVE TELEMETRY", 2, t->text);
+    am_text(fb, stride, r.x + 24, r.y + 22, "AnalG3N LIVE TELEMETRY", 2, am_hdr_text(t));
     const char *hint = "BACK RETURN";
-    am_text(fb, stride, r.x + r.w - 24 - am_text_w(hint, 1), r.y + 26, hint, 1, t->quiet);
+    am_text(fb, stride, r.x + r.w - 24 - am_text_w(hint, 1), r.y + 26, hint, 1, am_hdr_quiet(t));
 
     /* v10 decoder numbers come from analog.status (written about once a second while analog video runs) */
     const int live = s->mode && st->link && st->has_perf;
@@ -2030,19 +2058,26 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
     am_draw_glass_box(fb, stride, rail, t, rail_alpha,
                       rail_focused ? t->border : t->line, 58);
 
-    am_text(fb, stride, rail.x + 22, rail.y + 21, "AnalG3N", 2, t->text);
+    am_text(fb, stride, rail.x + 22, rail.y + 21, "AnalG3N", 2, am_hdr_text(t));
     {
         const char *ver = "v" AM_VERSION;
         int vw = am_text_w(ver, 1) + 20;
-        am_draw_pill(fb, stride, rail.x + rail.w - 20 - vw, rail.y + 17, 24,
-                     ver, 1, t->accent, 42, t->border, t->text);
+        if (t->header_fill)
+            am_draw_pill(fb, stride, rail.x + rail.w - 20 - vw, rail.y + 17, 24,
+                         ver, 1, t->ground, 255, t->ground, t->text);
+        else
+            am_draw_pill(fb, stride, rail.x + rail.w - 20 - vw, rail.y + 17, 24,
+                         ver, 1, t->accent, 42, t->border, t->text);
     }
 
     int cy = rail.y + 72;
     for (int i = 0; i < AM_CAT_COUNT; i++) {
         int active = (i == ui->cat);
         int rh = 82;
-        if (active) {
+        int solid = active && t->select_fill;
+        if (solid) {
+            am_rect(fb, stride, rail.x + 14, cy, rail.w - 28, rh - 6, rail_focused ? t->accent : t->line);
+        } else if (active) {
             am_round_blend_rect(fb, stride, rail.x + 14, cy, rail.w - 28, rh - 6, 8,
                                 t->accent, rail_focused ? 62 : 36);
             am_round_frame_rect(fb, stride, rail.x + 14, cy, rail.w - 28, rh - 6, 8, 1,
@@ -2052,16 +2087,18 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
                                 sub_tint, 56);
         }
         uint32_t lbl_col = active ? t->text : (rail_focused ? t->quiet : am_mix_rgb(t->quiet, t->ground, 80));
+        if (solid && rail_focused) lbl_col = t->ground;
         am_text(fb, stride, rail.x + 26, cy + 12, AM_CAT_NAMES[i], 2, lbl_col);
 
         char badge[48];
         am_cat_badge(i, s, st, badge, sizeof badge);
         uint32_t bcol = active ? t->accent : t->data;
         if (!rail_focused && !active) bcol = am_mix_rgb(bcol, t->ground, 96);
+        if (solid) bcol = rail_focused ? t->ground : t->accent;
         am_text_clipped(fb, stride, rail.x + 26, cy + 42, badge, 2, bcol, rail.w - 72);
 
         am_text(fb, stride, rail.x + rail.w - 34, cy + 27, chev, 2,
-                active ? t->accent : t->quiet);
+                (solid && rail_focused) ? t->ground : (active ? t->accent : t->quiet));
         cy += rh;
     }
 
@@ -2094,12 +2131,16 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
     am_draw_glass_box(fb, stride, sub, t, sub_alpha,
                       sub_focused ? t->border : t->line, 58);
 
-    am_text(fb, stride, sub.x + 24, sub.y + 21, AM_CAT_NAMES[ui->cat], 2, t->text);
+    am_text(fb, stride, sub.x + 24, sub.y + 21, AM_CAT_NAMES[ui->cat], 2, am_hdr_text(t));
     char cat_b[48];
     am_cat_badge(ui->cat, s, st, cat_b, sizeof cat_b);
     int cbw = am_text_w(cat_b, 1) + 22;
-    am_draw_pill(fb, stride, sub.x + sub.w - 20 - cbw, sub.y + 17, 26,
-                 cat_b, 1, t->accent, 42, t->border, t->text);
+    if (t->header_fill)
+        am_draw_pill(fb, stride, sub.x + sub.w - 20 - cbw, sub.y + 17, 26,
+                     cat_b, 1, t->ground, 255, t->ground, t->text);
+    else
+        am_draw_pill(fb, stride, sub.x + sub.w - 20 - cbw, sub.y + 17, 26,
+                     cat_b, 1, t->accent, 42, t->border, t->text);
 
     int count = 0;
     const int *rows = am_cat_rows(ui->cat, &count);
@@ -2113,8 +2154,14 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
         am_row_meta_t m = am_row_meta(id, s, st);
         int srow = (i == sel);
         uint32_t hi = m.warn_accent ? 0xFFFFB830u : t->accent;
+        /* Brutal: the selected row is a solid block; everything on it is drawn in the ground colour. */
+        int solid = srow && t->select_fill;
+        uint32_t ink = t->ground;
 
-        if (srow) {
+        if (solid) {
+            am_rect(fb, stride, sub.x + 16, ry, sub.w - 32, rowh - 6, sub_focused ? hi : t->line);
+            if (!sub_focused) ink = t->text;
+        } else if (srow) {
             am_round_blend_rect(fb, stride, sub.x + 16, ry, sub.w - 32, rowh - 6, 7,
                                 hi, sub_focused ? 58 : 34);
             am_round_frame_rect(fb, stride, sub.x + 16, ry, sub.w - 32, rowh - 6, 7, 1,
@@ -2123,7 +2170,7 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
             am_round_blend_rect(fb, stride, sub.x + 16, ry, sub.w - 32, rowh - 6, 5, sub_tint, 54);
         }
 
-        uint32_t lcol = srow ? t->text : (m.warn_accent ? 0xFFFFB830u : t->quiet);
+        uint32_t lcol = solid ? ink : (srow ? t->text : (m.warn_accent ? 0xFFFFB830u : t->quiet));
         am_text(fb, stride, sub.x + 28, ry + 18, m.label, 2, lcol);
 
         char val[64];
@@ -2136,16 +2183,18 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
             uint32_t pbg  = on ? t->accent : t->line;
             uint32_t prim = on ? t->accent : t->quiet;
             uint32_t ptxt = on ? t->text   : t->quiet;
-            am_draw_pill(fb, stride, rx_end - pw, ry + 10, 30, val, 2,
-                         pbg, on ? (srow ? 132 : 84) : 110, prim, ptxt);
+            int pa = on ? (srow ? 132 : 84) : 110;
+            if (solid)                    { pbg = ink; prim = ink; ptxt = on ? hi : t->quiet; pa = 255; }
+            else if (t->select_fill && on) { ptxt = t->ground; pa = 255; }
+            am_draw_pill(fb, stride, rx_end - pw, ry + 10, 30, val, 2, pbg, pa, prim, ptxt);
         } else if (m.kind == AM_RK_CHOICE) {
             int lbl_end = sub.x + 28 + am_text_w(m.label, 2) + 18;
             int max_vw = rx_end - 22 - lbl_end;
             int vw = am_text_w(val, 2);
             if (max_vw > 24 && vw > max_vw) vw = (max_vw / 12) * 12;
             int vx = rx_end - 22 - vw;
-            am_text_clipped(fb, stride, vx, ry + 18, val, 2, srow ? t->accent : t->data, vw);
-            am_text(fb, stride, rx_end - 14, ry + 18, chev, 2, srow ? t->text : t->quiet);
+            am_text_clipped(fb, stride, vx, ry + 18, val, 2, solid ? ink : (srow ? t->accent : t->data), vw);
+            am_text(fb, stride, rx_end - 14, ry + 18, chev, 2, solid ? ink : (srow ? t->text : t->quiet));
 
             if (id == R_CHANNEL) {
                 /* Compact 8-dot channel activity strip to the left of readout */
@@ -2154,7 +2203,7 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
                     for (int c = 0; c < 8; c++) {
                         int found = am_scan_found(st, s->band, c);
                         int is_ch = (c == s->channel);
-                        uint32_t dc = is_ch ? t->accent : (found ? t->data : t->line);
+                        uint32_t dc = is_ch ? (solid ? ink : t->accent) : (found ? t->data : t->line);
                         int dh = is_ch ? 18 : (found ? 12 : 8);
                         am_round_blend_rect(fb, stride, dots_x + c * 14,
                                             ry + 25 - dh / 2, 9, dh, 2, dc,
@@ -2166,7 +2215,7 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
                 if (sl_x > sub.x + 150) {
                     am_draw_slider(fb, stride, sl_x, ry + 20, 112, 10,
                                    s->gain == 0 ? 5 : s->gain, 10,
-                                   s->gain == 0 ? t->data : t->accent, t->line);
+                                   solid ? ink : (s->gain == 0 ? t->data : t->accent), t->line);
                 }
             } else if (id == R_HUD_COLOR) {
                 int sw_x = vx - 26;
@@ -2181,23 +2230,26 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
             snprintf(sv, sizeof sv, "< %s >", val);
             int vw = am_text_w(sv, 2);
             int vx = rx_end - vw;
-            am_text(fb, stride, vx, ry + 18, sv, 2, srow ? t->accent : t->data);
+            am_text(fb, stride, vx, ry + 18, sv, 2, solid ? ink : (srow ? t->accent : t->data));
             int sl_w = 132;
             int sl_x = vx - sl_w - 16;
             if (sl_x > sub.x + 28 + am_text_w(m.label, 2) + 12) {
                 am_draw_slider(fb, stride, sl_x, ry + 20, sl_w, 10,
                                s->sound_vol, 100,
-                               s->sound_vol > 0 ? (srow ? t->accent : t->data) : t->quiet,
+                               s->sound_vol > 0 ? (solid ? ink : (srow ? t->accent : t->data)) : t->quiet,
                                t->line);
             }
         } else if (m.kind == AM_RK_ACTION) {
             int pw = am_text_w(val, 2) + 28;
             uint32_t pcol = m.warn_accent ? 0xFFFFB830u : (srow ? t->accent : t->data);
-            am_draw_pill(fb, stride, rx_end - pw, ry + 10, 30, val, 2,
-                         pcol, srow ? 92 : 44, pcol, srow ? t->text : pcol);
+            if (solid)
+                am_draw_pill(fb, stride, rx_end - pw, ry + 10, 30, val, 2, ink, 255, ink, pcol);
+            else
+                am_draw_pill(fb, stride, rx_end - pw, ry + 10, 30, val, 2,
+                             pcol, srow ? 92 : 44, pcol, srow ? t->text : pcol);
         } else {
             int vw = am_text_w(val, 2);
-            am_text(fb, stride, rx_end - vw, ry + 18, val, 2, t->quiet);
+            am_text(fb, stride, rx_end - vw, ry + 18, val, 2, solid ? ink : t->quiet);
         }
         ry += rowh;
     }
@@ -2211,7 +2263,8 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
     am_blend_rect(fb, stride, sub.x + 18, sub.y + sub.h - 46, sub.w - 36, 1, t->line, 180);
     if (ui->toast[0]) {
         am_draw_pill(fb, stride, sub.x + 22, sub.y + sub.h - 38, 28, ui->toast, 1,
-                     t->accent, 54, t->accent, t->text);
+                     t->accent, t->select_fill ? 255 : 54, t->accent,
+                     t->select_fill ? t->ground : t->text);
     } else {
         am_row_meta_t sel_m = am_row_meta(rows[sel], s, st);
         const char *fhint = (sel_m.kind == AM_RK_SLIDER)
@@ -2241,7 +2294,8 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
     am_row_meta_t pm = am_row_meta(active_id, s, st);
     char phdr[64];
     snprintf(phdr, sizeof phdr, "SELECT %s", pm.label);
-    am_text_clipped(fb, stride, pop.x + 20, pop.y + 19, phdr, 2, t->accent, pop.w - 40);
+    am_text_clipped(fb, stride, pop.x + 20, pop.y + 19, phdr, 2,
+                    t->header_fill ? t->ground : t->accent, pop.w - 40);
 
     int cur_val = am_pick_current(active_id, s);
     int psel = am_clampi(ui->pick_idx, 0, opt_n - 1);
@@ -2252,7 +2306,10 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
     for (int i = pfirst; i < opt_n && i < pfirst + AM_POP_VIS; i++) {
         int foc = (i == psel);
         int chosen = (i == cur_val);
-        if (foc) {
+        int psolid = foc && t->select_fill;
+        if (psolid) {
+            am_rect(fb, stride, pop.x + 14, py, pop.w - 28, prowh - 4, t->accent);
+        } else if (foc) {
             am_round_blend_rect(fb, stride, pop.x + 14, py, pop.w - 28, prowh - 4, 6, t->accent, 64);
             am_round_frame_rect(fb, stride, pop.x + 14, py, pop.w - 28, prowh - 4, 6, 1, t->accent);
         }
@@ -2265,13 +2322,13 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
             am_round_frame_rect(fb, stride, tx, py + 14, 14, 14, 4, 1, t->text);
             tx += 24;
         }
-        am_text_clipped(fb, stride, tx, py + 14, olbl, 2, foc ? t->text : t->quiet,
+        am_text_clipped(fb, stride, tx, py + 14, olbl, 2, psolid ? t->ground : (foc ? t->text : t->quiet),
                         pop.w - (tx - pop.x) - 44);
 
         /* Radio indicator dot on right */
         int dx = pop.x + pop.w - 36;
         if (chosen) {
-            am_round_blend_rect(fb, stride, dx, py + 14, 14, 14, 7, t->accent, 255);
+            am_round_blend_rect(fb, stride, dx, py + 14, 14, 14, 7, psolid ? t->ground : t->accent, 255);
         } else {
             am_round_frame_rect(fb, stride, dx, py + 14, 14, 14, 7, 1, t->line);
         }
@@ -2292,6 +2349,7 @@ static void am_draw(uint32_t *fb, int stride, const am_theme_t *t,
                     const am_ui_t *ui, const am_image_t *bg, long now_ms)
 {
     (void)bg; (void)now_ms;
+    am_style_set(t);
     if (ui->channel_panel) {
         am_draw_channel_grid(fb, stride, t, s, st, ui);
         return;
