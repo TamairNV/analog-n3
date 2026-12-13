@@ -2636,6 +2636,15 @@ static u32 g_ch0_retry = 0u;
 static u64 g_ch0_try_us = 0ULL;
 #define CH0_RETRY_N  20u          /* every 3 s: up to a minute per tune */
 #define CH0_RETRY_US 3000000ULL
+/** Hybrid antenna mode (set-antenna hybrid): DUAL (fade-proof, ~20 dB picture ceiling) while the CH0 AGC is near
+ *  the top (weak / medium signal), the AUTO best single antenna (full quality) once the AGC has backed off to
+ *  idx >= HYB_SINGLE_IDX for HYB_SINGLE_N epochs; back to DUAL at once when it climbs to idx <= HYB_DUAL_IDX. */
+static int g_hyb_dual = 1;
+static u32 g_hyb_n = 0u;
+#define HYB_SINGLE_IDX 9     /* AGC 10 dB below its top: ~40 dB SNR, a 20 dB fade still leaves a clean picture */
+#define HYB_DUAL_IDX   6
+#define HYB_SINGLE_N   12u
+
 static int g_ch0_inline = 1;           /* AGC steps ride on the next stream command (hook_n3_ch0agc) */
 static s32 g_ch0_page = -1;            /* CH0 r7c as found at the last gain apply */
 static u32 g_ch0_pending = 0u;         /* inline CH0 gain word for the next CMD_IQ_FIELD_FM, 0 = none */
@@ -4150,6 +4159,7 @@ int c_main(int argc, char **argv)
                             else if (starts_with(av, "rx0"))    cur_ant = 3u;
                             else if (starts_with(av, "rx1"))    cur_ant = 4u;
                             else if (starts_with(av, "dual"))   cur_ant = 5u; /* clean 0x0c ANT2+ANT3 MRC */
+                            else if (starts_with(av, "hybrid")) cur_ant = 6u; /* DUAL when weak, best single when strong */
                             else {
                                 s32 v = parse_dec(av);
                                 if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 5u : (u32)v;
@@ -4507,7 +4517,8 @@ int c_main(int argc, char **argv)
             n3_ch0_gain_retry(fd);
             int is_probe = 0;
             u32 asel;
-            const u32 sel_ant = (cur_ant >= 5u && g_dual_fallback) ? 0u : cur_ant;
+            const u32 eff_ant = (cur_ant == 6u) ? (g_hyb_dual ? 5u : 0u) : cur_ant;
+            const u32 sel_ant = (eff_ant >= 5u && g_dual_fallback) ? 0u : eff_ant;
             if (sel_ant >= 1u && sel_ant <= 4u) {
                 asel = sel_ant - 1u; /* 1=ANT2(0), 2=ANT3(1), 3=RX0(2), 4=RX1(3) */
             } else if (sel_ant >= 5u) {
@@ -4737,6 +4748,20 @@ int c_main(int argc, char **argv)
 
                     /* DUAL reports its level ~2.4x the single-antenna peak at the same RMS (2026-12-13): rescale */
                     if (g_n3_0900) n3_ch0_agc(fd, asel == 4u ? (cur_pk_iq * 5u) / 12u : cur_pk_iq);
+                    if (cur_ant == 6u && g_ch0_idx >= 0) {
+                        if (g_hyb_dual && g_ch0_idx >= HYB_SINGLE_IDX) {
+                            if (++g_hyb_n >= HYB_SINGLE_N) {
+                                g_hyb_dual = 0; g_hyb_n = 0u;
+                                g_ant_probe_idx = 0u; g_ant_probe_rem = 1u;   /* pick the best single chain */
+                                out_str("[hybrid] strong -> best single antenna\n");
+                            }
+                        } else if (!g_hyb_dual && g_ch0_idx <= HYB_DUAL_IDX) {
+                            g_hyb_dual = 1; g_hyb_n = 0u;
+                            out_str("[hybrid] weak -> DUAL\n");
+                        } else {
+                            g_hyb_n = 0u;
+                        }
+                    }
                     if (g_rf_gain_mode == 0 && !g_n3_0900) { /* N3 0900: no AUTO steps (see seize_apply) */
                         u32 up_thr = (g_rf_gain_idx == 12) ? 95u :
                                      ((g_rf_gain_idx == 4) ? 85u : ((g_rf_gain_idx < 4) ? 115u : 175u));
