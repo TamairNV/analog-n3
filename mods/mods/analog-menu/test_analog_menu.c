@@ -397,10 +397,10 @@ int main(int argc, char **argv)
     {
         char vb[64];
         am_row_value(R_ABOUT, &s, &st, NULL, vb, sizeof vb);
-        CHECK(!strcmp(vb, "AnalG3N v" ANALG3N_VERSION), "VERSION row shows release (no daemon version)");
+        CHECK(!strcmp(vb, "v" ANALG3N_VERSION), "VERSION row shows release (no daemon version)");
         am_status_parse("version=" ANALG3N_VERSION "\n", &st);
         am_row_value(R_ABOUT, &s, &st, NULL, vb, sizeof vb);
-        CHECK(!strcmp(st.version, ANALG3N_VERSION) && !strcmp(vb, "AnalG3N v" ANALG3N_VERSION),
+        CHECK(!strcmp(st.version, ANALG3N_VERSION) && !strcmp(vb, "v" ANALG3N_VERSION),
               "VERSION row: matching SDR daemon shows plain release");
         am_status_parse("version=9.0.99\n", &st);
         am_row_value(R_ABOUT, &s, &st, NULL, vb, sizeof vb);
@@ -472,6 +472,26 @@ int main(int argc, char **argv)
     am_input(&ui, &s, &st, 103, 1000, g_theme_count); /* row 2: AnalG3N BEEPS */
     am_input(&ui, &s, &st, 28, 1000, g_theme_count);  /* turn on */
     CHECK(s.odji_menu_beeps == 1, "AnalG3N BEEPS toggled on");
+    CHECK(!strcmp(am_row_meta(R_ODJI_BEEPS, &s, &st).label, "MENU BEEPS"), "beeps row label is MENU BEEPS");
+
+    /* No row label or value anywhere in the menu shows the old brand. */
+    {
+        int bad = 0;
+        for (int c = 0; c < AM_CAT_COUNT; c++) {
+            int cnt = 0;
+            const int *rows = am_cat_rows(c, &cnt);
+            for (int i = 0; i < cnt; i++) {
+                char v[96];
+                am_row_meta_t m = am_row_meta(rows[i], &s, &st);
+                am_row_value(rows[i], &s, &st, NULL, v, sizeof v);
+                if (strstr(m.label, "AnalG3N") || strstr(v, "AnalG3N")) {
+                    printf("  brand in row %d: %s / %s\n", rows[i], m.label, v);
+                    bad++;
+                }
+            }
+        }
+        CHECK(bad == 0, "no visible AnalG3N in any row");
+    }
     am_input(&ui, &s, &st, 103, 1000, g_theme_count); /* row 3: BUZZER VOLUME (slider) */
     rc = am_input(&ui, &s, &st, 106, 1000, g_theme_count); /* physical LEFT -> -10% */
     CHECK(rc == AM_RES_APPLY && s.sound_vol == 90 && ui.preview_vol == 90, "LEFT lowers volume 10%");
