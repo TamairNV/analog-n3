@@ -315,6 +315,26 @@ int main(int argc, char **argv)
         CHECK(PX(rail.x + rail.w - 10, rail.y + 30) == t.text, "brutal header is a solid text-colour bar");
         CHECK(PX(rail.x + 18, rail.y + 72 + 4) == t.accent, "brutal selected rail row is solid accent");
 
+        /* HUD preview panel: its header title must be readable on the solid header bar. */
+        {
+            am_ui_t hui;
+            init_ui(&hui);
+            hui.depth = AM_DEPTH_SUB;
+            hui.cat = AM_CAT_HUD;
+            memset(fb, 0, npx * sizeof(uint32_t));
+            am_draw(fb, AM_FRAME_W, &t, &bs, &bst, &hui, NULL, 0);
+            am_rect_t pr = am_hud_preview_rect(&bs, &hui);
+            int title_px = 0, badge_px = 0;
+            for (int y = pr.y + 17; y < pr.y + 17 + 7 * 2; y++) {
+                for (int x = pr.x + 24; x < pr.x + 24 + 200; x++)
+                    if (PX(x, y) == t.ground) title_px++;
+                for (int x = pr.x + pr.w - 140; x < pr.x + pr.w - 20; x++)
+                    if (PX(x, y) == t.ground) badge_px++;
+            }
+            CHECK(title_px > 20, "brutal HUD preview title is drawn in ground on the white header");
+            CHECK(badge_px > 200, "brutal HUD preview badge is a dark pill on the white header");
+        }
+
         memset(fb, 0, npx * sizeof(uint32_t));
         am_theme_parse(dark_json, &t);
         am_draw(fb, AM_FRAME_W, &t, &bs, &bst, &bui, NULL, 0);

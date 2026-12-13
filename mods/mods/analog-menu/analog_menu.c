@@ -1897,12 +1897,16 @@ static void am_draw_hud_preview(uint32_t *fb, int stride, const am_theme_t *t,
     }
 
     am_text(fb, stride, pr.x + 22, pr.y + 21,
-            pr.w >= 700 ? "LIVE HUD PREVIEW" : "HUD PREVIEW", 2, t->text);
+            pr.w >= 700 ? "LIVE HUD PREVIEW" : "HUD PREVIEW", 2, am_hdr_text(t));
     const char *pbadge = (side == G3H_SIDE_OFF) ? "HIDDEN"
                        : (layout == G3H_LAY_SIDE_MID ? "SIDE MID" : "G3 BAR");
     int pbw = am_text_w(pbadge, 1) + 22;
-    am_draw_pill(fb, stride, pr.x + pr.w - 20 - pbw, pr.y + 17, 26,
-                 pbadge, 1, t->accent, 52, t->border, t->text);
+    if (t->header_fill)
+        am_draw_pill(fb, stride, pr.x + pr.w - 20 - pbw, pr.y + 17, 26,
+                     pbadge, 1, t->ground, 255, t->ground, t->text);
+    else
+        am_draw_pill(fb, stride, pr.x + pr.w - 20 - pbw, pr.y + 17, 26,
+                     pbadge, 1, t->accent, 52, t->border, t->text);
 
     /* 1. Big Magnified Live Render Showcase Box */
     int bx = pr.x + 20;
