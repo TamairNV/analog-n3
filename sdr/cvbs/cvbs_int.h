@@ -80,6 +80,7 @@ struct cvbs {
     int     color_on;
     uint32_t clk_n, clk_s;           /* clicks / samples in the current field */
     int     burst_rej;               /* bursts skipped in a row as outliers */
+    float   agree;                   /* EMA of each burst's agreement (cos) with the reference: colour killer */
     float   pal_pol;                 /* PAL V-switch polarity vs line number (EMA of +-1) */
 
     cvbs_aline_t al[NAL];

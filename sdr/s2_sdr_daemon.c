@@ -160,6 +160,10 @@ struct linux_dirent64 {
 #define CMD_SET_RX_GAIN      16u
 #define CP_CTRL_ADDR         0x611ff000u  /* Sparrow2 AP<->CP control block (s2_cp_offload.h) */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
+#define SEIZE_ADDR           0x73052e1cu  /* N3 0900 L1C2 DSP decode-request send site */
+#define SEIZE_STOCK          0xf0084620u
+#define SEIZE_PATCH          0xf008e001u
+#define SEIZE_STUB           0xf0154620u  /* zero-seize stub hook word (s2_rf_switch.sh, OpenN3Display) */
 
 struct __attribute__((packed)) odji_req {
     u32 magic, cmd, a0, a1, a2, a3;
@@ -477,7 +481,9 @@ static int spec_consume(int fd, u32 tmo);
 static void spec_discard(int fd);
 static void spec_reap_out(int fd);
 
-static volatile u32 g_cp_ready = 0u;  /* 1 = Sparrow2 CP 624 MHz DSP offload active (15.36 MSPS!) */
+static volatile u32 g_cp_ready = 0u;  /* 1 = Sparrow2 CP 624 MHz hook booted & ready (CP_READY_MAGIC) */
+static volatile u32 g_cp_want  = 0u;  /* N3 opt-in (set-cp 0|1, default 0): request flag 64 on stream */
+static volatile u32 g_bb_cp    = 0u;  /* active CP offload state for the epoch currently in g_bb_ring */
 
 static void close_sparrow2_bulk10(int fd)
 {
@@ -490,6 +496,7 @@ static void close_sparrow2_bulk10(int fd)
     g_spec_pending  = 0;
     g_spec_urb_live = 0; /* closing the fd kills any in-flight URB */
     __atomic_store_n(&g_cp_ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_bb_cp, 0u, __ATOMIC_RELEASE);
     if (fd < 0) return;
     u32 iface = IFACE_BULK10;
     sys_ioctl(fd, USBDEVFS_RELEASEINTERFACE, &iface);
@@ -1619,7 +1626,14 @@ static u32          g_agc_hi_streak  = 0u;
 static u32          g_agc_low_streak = 0u;
 static int g_seize_on = 0;   /* N3 seize fix word is live on the radio (see seize_apply) */
 static int g_seize_stub = 0; /* N3 zero-seize stub is live (s2_rf_switch.sh, n3_zero_seize): nothing to patch, retunes stay instant */
-static int g_n3_0900  = 0;   /* seize word seen (stock or patched): N3 0900 L1C2, no AUTO gain steps */
+static volatile int g_n3_0900 = 0; /* seize word seen (stock or patched): N3 0900 L1C2, no AUTO gain steps */
+static inline u32 cp_offload_active(void)
+{
+    if (!__atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE)) return 0u;
+    if (__atomic_load_n(&g_n3_0900, __ATOMIC_ACQUIRE))
+        return __atomic_load_n(&g_cp_want, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    return 1u;
+}
 static volatile u32 g_inline_gain    = 1u;  /* see request_rf_gain_idx */
 static s32          g_gain_pending   = -1;  /* inline gain step for the next stream request */
 
@@ -2009,20 +2023,30 @@ static int probe_hook_live(int *fdp)
     }
     if (s2_cmd(*fdp, CMD_PING, 0, 0, 0, 0, &rsp, pinfo, sizeof(pinfo), 1000) == 0) {
         g_rf_hooked = 1;
+        u32 szw = 0u;
+        if (s2_cmd(*fdp, CMD_R32, SEIZE_ADDR, 1u, 0, 0, &rsp, &szw, 4u, 500) == 0 &&
+            rsp.len >= 4u && (szw == SEIZE_STOCK || szw == SEIZE_PATCH || szw == SEIZE_STUB)) {
+            __atomic_store_n(&g_n3_0900, 1, __ATOMIC_RELEASE);
+        }
         u32 cp_rdy = 0u;
         if (s2_cmd(*fdp, CMD_R32, CP_CTRL_ADDR, 1u, 0, 0, &rsp, &cp_rdy, 4u, 500) == 0 &&
             rsp.len >= 4u && cp_rdy == CP_READY_MAGIC) {
             __atomic_store_n(&g_cp_ready, 1u, __ATOMIC_RELEASE);
-            out_str("s2_sdr_daemon: Sparrow2 CP 624MHz DSP offload ACTIVE (15.36 MSPS 360-MRC + IF filter)\n");
+            if (__atomic_load_n(&g_n3_0900, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_cp_want, __ATOMIC_ACQUIRE))
+                out_str("s2_sdr_daemon: Sparrow2 CP 624MHz DSP hook READY (opt-in on N3: send 'set-cp 1' to enable)\n");
+            else
+                out_str("s2_sdr_daemon: Sparrow2 CP 624MHz DSP offload ACTIVE (15.36 MSPS 360-MRC + IF filter)\n");
         } else {
             __atomic_store_n(&g_cp_ready, 0u, __ATOMIC_RELEASE);
         }
+        __atomic_store_n(&g_bb_cp, cp_offload_active(), __ATOMIC_RELEASE);
         return 1;
     }
     close_sparrow2_bulk10(*fdp);
     *fdp = -1;
     g_rf_hooked = 0;
     __atomic_store_n(&g_cp_ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_bb_cp, 0u, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -2364,7 +2388,7 @@ static volatile u32 g_dcfit = 1u;  /* N3: on (640/640 clean strips measured with
  * again, because the N3 L1C takes a new bandwidth only at a tune. */
 #define FM_FLAG_WIDE20  32768u
 #define FM_FLAG_RING_LK 65536u   /* RXDFE ring in AP LK-SRAM 0x61100000 (512 KiB, 1 antenna) */
-static volatile int g_rx_bw20 = 0;      /* wish: 1 = 20 MHz */
+static volatile int g_rx_bw20 = 0;      /* wish: 1 = 20 MHz. Live switch works (-52 dB, 640/640), but as the boot default the decoder ran at the wrong rate (diagonal sync bars, 2026-12-14): keep 10 MHz until fixed */
 static volatile int g_ring_lk = 1;      /* 1 = LK-SRAM ring (set-ringlk 0|1); default since 2026-12-12 */
 static int g_bw_applied = 4;            /* bandwidth code of the last setup (4 = 10 MHz, 5 = 20 MHz) */
 static u32 g_bw20_base = 0u;            /* asel base of the RXDFE pair that ticks at bw=5: 0 = 2/3, 2 = 0/1 */
@@ -2589,10 +2613,7 @@ static void bb_resume_worker(void)
  * writing the stock word back does not revive it, so any retune first needs a radio reset (seize_reload).
  * Opt-in: ODJI_DIR/n3_seize_fix. The live word also identifies N3 0900, which disables AUTO gain steps
  * (CH1 r25 has no effect on N3 and every step costs holes and resyncs). */
-#define SEIZE_ADDR  0x73052e1cu
-#define SEIZE_STOCK 0xf0084620u
-#define SEIZE_PATCH 0xf008e001u
-#define SEIZE_STUB  0xf0154620u   /* zero-seize stub hook word (s2_rf_switch.sh, from OpenN3Display) */
+/* SEIZE_ADDR / SEIZE_STOCK / SEIZE_PATCH / SEIZE_STUB defined near CP_CTRL_ADDR above. */
 
 /**
  * Applies the seize fix after a locked tune, if the opt-in file exists.
@@ -2785,6 +2806,22 @@ static void n3_ch0_agc(int fd, u32 pk)
     if (g_ch0_hold) { g_ch0_hold--; return; }   /* the last step lands one epoch later: skip its stale peaks */
     n3_ch0_db10_init();
     n3_ch0_learn(pk);
+    /* One 256-sample snapshot per epoch is a noisy level reading (in flight 2026-12-14: 15, 520, 20, 864 at the
+     * same gain, so the AGC swung across 15 indices). Decide on agreeing readings only: too hot = the last 2
+     * both hot (acting on the smaller), too quiet = none of the last 4 reached pk_lo (acting on their max). */
+    {
+        static u32 h[4]; static u32 hn;
+        static int h_idx = -1;
+        if (h_idx != g_ch0_idx) { h_idx = g_ch0_idx; hn = 0u; }
+        h[hn & 3u] = pk; hn++;
+        const u32 a = h[(hn - 1u) & 3u], b = (hn >= 2u) ? h[(hn - 2u) & 3u] : 0u;
+        u32 mx = 0u;
+        for (u32 i = 0; i < 4u && i < hn; i++) if (h[i] > mx) mx = h[i];
+        if (hn >= 2u && a >= g_ch0_agc_pk_hi && b >= g_ch0_agc_pk_hi) pk = a < b ? a : b;
+        else if (hn >= 4u && mx < g_ch0_agc_pk_lo) pk = mx;
+        else { g_ch0_lo = 0u; return; }
+        g_ch0_lo = 1u;   /* the quiet branch below then acts at once: the 4-reading window already agreed */
+    }
     const s32 aim_db10 = approx_20log10((g_ch0_agc_pk_hi + g_ch0_agc_pk_lo) / 2u) * 10;
     const s32 pk_db10  = approx_20log10(pk ? pk : 1u) * 10;
     int ni = g_ch0_idx;
@@ -3372,8 +3409,11 @@ static int cpu_has_fp16(void)
 
 static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
 {
-    u32 cp_on   = __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
-    u32 want_fs = (vmode == 1u) ? 7680000u : ((cp_on || wide20_active()) ? 15360000u : 10240000u);
+    u32 cp_on   = __atomic_load_n(&g_bb_cp, __ATOMIC_ACQUIRE);
+    /* N3: at bw=5 the ring still runs at 15.36 MSPS (the G3's is 30.72), so the hook's lag-2 path (flag 32768)
+     * gave 7.68 MSPS that the decoder read as 15.36: diagonal sync bars (bbdump 2026-12-14 decodes clean at 7.68).
+     * 20 MHz on the N3 = the wider RF filter through the usual 3:2 10.24 MSPS path. */
+    u32 want_fs = (vmode == 1u) ? 7680000u : (cp_on ? 15360000u : 10240000u);
     int deint   = __atomic_load_n(&g_deinterlace, __ATOMIC_RELAXED);
     cvbs_cfg_t c;
     c.fs         = want_fs;
@@ -3702,7 +3742,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " txw="); pp = buf_u64(pp, (u64)((txd >> 6) & 7u));
                 pp = buf_str(pp, " m7lag_us="); pp = buf_u64(pp, (u64)(txd & 63u) * 250u);
                 pp = buf_str(pp, " pf="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED));
-                pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_cp_ready, __ATOMIC_RELAXED));
+                pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_cp, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
                 *pp++ = '\n';
                 sys_write(1, pb, (size_t)(pp - pb));
@@ -4523,6 +4563,18 @@ int c_main(int argc, char **argv)
                             }
                         } else if (starts_with(line, "set-ringlk ")) {
                             g_ring_lk = (parse_dec(line + 11) != 0) ? 1 : 0;   /* next stream request */
+                        } else if (starts_with(line, "set-cp ")) {
+                            u32 w = (parse_dec(line + 7) != 0) ? 1u : 0u;
+                            if (w != __atomic_load_n(&g_cp_want, __ATOMIC_RELAXED)) {
+                                __atomic_store_n(&g_cp_want, w, __ATOMIC_RELEASE);
+                                pipe_pending_reset = 1;
+                            }
+                            char cb[96], *q = cb;
+                            q = buf_str(q, "[cp] want=");   q = buf_u64(q, (u64)w);
+                            q = buf_str(q, " ready=");      q = buf_u64(q, (u64)__atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE));
+                            q = buf_str(q, " active=");     q = buf_u64(q, (u64)cp_offload_active());
+                            *q++ = '\n'; *q = 0;
+                            out_str(cb);
                         } else if (starts_with(line, "set-dcfit ")) {
                             g_dcfit = (parse_dec(line + 10) != 0) ? 1u : 0u;   /* next stream request */
                         } else if (starts_with(line, "set-ntsc-vflip ")) {
@@ -4728,13 +4780,13 @@ int c_main(int argc, char **argv)
                 asel = g_auto_ant_idx & 3u;
             }
             int cur_vmode = g_video_mode;
-            u32 cp_on = __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
-            const int w20 = wide20_active();
+            u32 cp_on = cp_offload_active();
+            const int w20 = wide20_active() && !cp_on;
             if (w20 && !g_bw20_pair_ok && now_us() - g_bw20_pair_try_us >= 500000ULL) {
                 g_bw20_pair_try_us = now_us();
                 (void)bw20_detect_pair(fd);
             }
-            const u32 fs15 = cp_on || w20;   /* 15.36 MSPS output: CP offload or the 20 MHz lag-2 path */
+            const u32 fs15 = cp_on;   /* 15.36 MSPS output: CP offload (N3 20 MHz uses the 3:2 path, see want_fs) */
             u32 probe_bytes = fs15 ? (g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B)
                                    : (g_locked_ntsc ? FM_FIELD_NTSC_10M_B : FM_FIELD_PAL_10M_B);
             u32 epoch_bytes = fs15 ? (g_locked_ntsc ? FM_EPOCH_NTSC_B : FM_EPOCH_PAL_B)
@@ -4751,11 +4803,10 @@ int c_main(int argc, char **argv)
                 if (w20) {
                     /* 1 antenna in the pair that ticks at bw=5 (the hook ignores the flag for 2 antennas) */
                     if (asel >= 4u) asel = 0u;
-                    asel = g_bw20_base + (asel & 1u);
-                    fm_flags |= FM_FLAG_WIDE20;
+                    asel = g_bw20_base + (asel & 1u);   /* no FM_FLAG_WIDE20 on the N3: see want_fs */
                 }
             }
-            if (g_ring_lk && asel < 4u) fm_flags |= FM_FLAG_RING_LK;
+            if (g_ring_lk && !cp_on && asel < 4u) fm_flags |= FM_FLAG_RING_LK;
             if (!is_probe && g_gapfill) fm_flags |= FM_FLAG_GAP_FILL;
             if (!is_probe && g_dcfit)   fm_flags |= FM_FLAG_DC_FIT;
             if (g_bigreq)               fm_flags |= FM_FLAG_BIGREQ;
@@ -4860,6 +4911,7 @@ int c_main(int argc, char **argv)
                  * the next one is pipelined behind it (see g_spec_req). */
                 static u32 s_last_stream_asel  = 0xffffffffu;
                 static int s_last_stream_vmode = -1;
+                static u32 s_last_stream_cp    = 0xffffffffu;
                 /* Publish the parameters first: the epoch signal wakes the worker, which would
                  * otherwise decode one window with the old vmode / sample rate. */
                 __atomic_store_n(&g_bb_freq,  cur_freq,        __ATOMIC_RELAXED);
@@ -4867,10 +4919,13 @@ int c_main(int argc, char **argv)
                 __atomic_store_n(&g_bb_ch,    cur_ch,          __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_ant,   sel_ant,         __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_chain, asel,            __ATOMIC_RELAXED);
+                __atomic_store_n(&g_bb_cp,    cp_on,           __ATOMIC_RELEASE);
                 __atomic_store_n(&g_bb_vmode, (u32)cur_vmode,  __ATOMIC_RELEASE);
-                if (pipe_pending_reset || asel != s_last_stream_asel || cur_vmode != s_last_stream_vmode) {
+                if (pipe_pending_reset || asel != s_last_stream_asel || cur_vmode != s_last_stream_vmode ||
+                    cp_on != s_last_stream_cp) {
                     s_last_stream_asel  = asel;
                     s_last_stream_vmode = cur_vmode;
+                    s_last_stream_cp    = cp_on;
                     bb_signal_epoch(pipe_pending_reset);
                     pipe_pending_reset = 0;
                 }

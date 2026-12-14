@@ -1,5 +1,5 @@
 /*
- * Sparrow2 CP Cortex-M7 volatile hook linker script (G3 01.00.1400/1600).
+ * Sparrow2 CP Cortex-M7 volatile hook linker script (G3 01.00.1400/1600 & N3 01.00.0900).
  * - Code + 4 KiB ITCM-resident g_lut64 live in verified writable zero-wait-state CP ITCM
  *   at 0x0006e500..0x0006ffff (6,912 B free past cp.bin end @ 0x6e490 -> 0 L1D misses!).
  * - Writable .bss (g_st, ~64 B) lives at 0x611fe000..0x611fefff (4 KiB, cached WT via CP MPU R12; ZERO SHARERAM writes!).

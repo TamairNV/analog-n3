@@ -25,7 +25,10 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
     const cvbs_aline_t *a = slot(d, lam), *up = slot(d, lam - S->comb_d), *dn = slot(d, lam + S->comb_d);
     if (!a) return;
     const float spanf = (float)S->span_ratio * d->sync_h;
-    const CF inv = (CF)(1.0f / spanf), bl = (CF)d->blank;
+    /* NTSC black sits at 7.5 IRE above blanking (setup): without it blacks rendered as a milky +19/255 grey and the
+     * whole picture lost 7.5 % contrast (G3 tinkerglass SETUP = 0.075 NTSC, 0 PAL) */
+    const float setup = S->id == CVBS_PAL ? 0.0f : 0.075f;
+    const CF inv = (CF)(1.0f / ((1.0f - setup) * spanf)), bl = (CF)(d->blank + setup * spanf);
     const int color = rc->color;
     /* comb: 3-line where both neighbours match, else the matching 2-line, else 1-D (band-pass alone). Match: the
      * line difference with the subcarrier notched out, over 3 px. Missing neighbour: an infinite mismatch. */
@@ -89,7 +92,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
              * attenuated where it is mostly cross-colour (luma leaking into the chroma band): at sharp horizontal
              * luma steps (OSD glyph sides, fine detail) and where the comb found the lines disagreeing (vertical luma
              * steps: glyph tops and bottoms). Real colour loses ~1 px at such edges, below the chroma bandwidth. */
-            const CF c2f = (CF)2, c3f = (CF)3, c4f = (CF)4, c08 = (CF)0.8f, c015 = (CF)0.15f, c16 = (CF)(1.0f / 16.0f);
+            const CF c2f = (CF)2, c3f = (CF)3, c4f = (CF)4, c08 = (CF)0.5f, c015 = (CF)0.25f, c16 = (CF)(1.0f / 16.0f);
             for (int i = 0; i < CH; i++) {
                 CF km = kw[i - 2] > kw[i - 1] ? kw[i - 2] : kw[i - 1];   /* comb fallback, max over i-2 .. i+2 */
                 km = km > kw[i] ? km : kw[i];
@@ -142,7 +145,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
         RENDER_YUV_NEON
         for (; i < CH; i++) {
             float yv = ((float)Y[i] - (float)bl) * (float)inv;
-            float sat = clampf((1.04f - yv) * (1.0f / 0.12f), 0.0f, 1.0f) * clampf(yv * (1.0f / 0.05f), 0.0f, 1.0f);
+            float sat = clampf((1.10f - yv) * (1.0f / 0.12f), 0.0f, 1.0f) * clampf(yv * (1.0f / 0.05f), 0.0f, 1.0f);
             float r0 = (float)U[i], i0 = (float)V[i];
             float uu = gu * sat * (r0 * rre + i0 * rim), vv = gv * sat * (i0 * rre - r0 * rim);
             float m2v = uu * uu + vv * vv, cr = m2v / (m2v + CORE2);

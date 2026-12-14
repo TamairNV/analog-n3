@@ -19,7 +19,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
 #include "s2_cp_offload.h"
 #endif
 
@@ -199,7 +199,8 @@ static uint32_t g_warm_mean_abs;
 /* gap filler across epochs, reader-relative: [0]=fill_pending [1]=gap offset [2]=off_env [3]=off_env_ok [4]=last_adv_c [5]=cyc0 */
 static uint32_t g_warm_gf[7];   /* [6] = rate_q20 the envelope was projected with (O07) */
 static uint8_t  g_warm_dup2;        /* 1 if 2-ant RXDFE DMA writes 16 B/sample half-updated beats */
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
+/* CP 624 MHz DSP offload (G3 + opt-in N3 -DENABLE_CP_OFFLOAD, ported from OpenN3Display GPL-3.0) */
 static uint8_t  g_cp_need_reseed;   /* 1 = force CP cold DC/envelope seed on next chunk */
 
 /* Start a CP job; returns its sequence number (0 = CP not ready). The control block belongs to the CP
@@ -330,9 +331,10 @@ static void stop_warm_dma_if_active(void)
         rxdfe_stop_dma(get_live_dump_base());
         g_warm_ctl = 0u;
     }
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
     cp_idle_hint();
-#else
+#endif
+#ifndef TARGET_G3_1400
     n3_set_seize_suppress(0);
 #endif
 }
@@ -1053,7 +1055,9 @@ static __attribute__((naked, noinline)) uint32_t m7_fm_32_asm(
     const uint32_t *src, uint32_t *dst32, uint32_t n_groups6,
     uint32_t packed_ctrl, uint32_t dc_z, const int8_t *lut)
 {
+#ifndef __clang__
     (void)src; (void)dst32; (void)n_groups6; (void)packed_ctrl; (void)dc_z; (void)lut;
+#endif
     __asm__ volatile(
         "push    {r4-r11, lr}\n\t"
         "sub     sp, sp, #12\n\t"           /* 36 + 12 = 48 B (8-byte AAPCS aligned) */
@@ -1217,8 +1221,10 @@ static __attribute__((naked, noinline)) void m7_fm_dual_coh_decim2_asm(
     const uint32_t *src, uint16_t *dst16, uint32_t n_out_pairs,
     uint32_t *io_state, const uint32_t *dc_ab, const int8_t *lut, uint32_t env_sq_thr)
 {
+#ifndef __clang__
     (void)src; (void)dst16; (void)n_out_pairs; (void)io_state;
     (void)dc_ab; (void)lut; (void)env_sq_thr;
+#endif
     __asm__ volatile(
         "push    {r4-r11, lr}\n\t"
         "sub     sp, sp, #28\n\t"           /* 36 + 28 = 64 B (8-byte AAPCS aligned) */
@@ -1548,7 +1554,9 @@ static __attribute__((naked, noinline)) uint32_t m7_fm_loop4_lag2_asm(
     const uint32_t *src, uint32_t *dst32, uint32_t n_groups4,
     uint32_t ps, uint32_t dc_pack, const int8_t *lut)
 {
+#ifndef __clang__
     (void)src; (void)dst32; (void)n_groups4; (void)ps; (void)dc_pack; (void)lut;
+#endif
     __asm__ volatile(
         "push    {r4-r11, lr}\n\t"
         "cmp     r2, #0\n\t"
@@ -2081,7 +2089,7 @@ stop:
 #define DWT_CYCCNT_REG (*(volatile uint32_t *)0xE0001004u)
 #endif
 #define FM_FILL_WORD   0x807f807fu   /* +127 / -128 alternating: never produced by the FM packers in runs */
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
 /* dc_fit pipeline: the AP fits chunk N+1 while the CP demodulates chunk N (the CP alone uses ~87 % of
  * real time, the serial fit pushed it past). A TX slot the CP job writes is published (g_tx_wr) only
  * once that job is done. Waits for the job in flight and publishes; 0 = the CP job failed. */
@@ -2123,7 +2131,15 @@ static __attribute__((noinline)) void n3_tpl_patch(void)
     if (!g_n3_tpl_gain) return;
     const uint32_t w25 = 0x2500u | ((g_n3_tpl_gain >> 8) & 0xffu);
     const uint32_t w2d = 0x2d00u | (g_n3_tpl_gain & 0xffu);
-    for (uint32_t a = N3_TPL_LO; a < N3_TPL_HI; a += 4u) {
+    /* A whole-region sweep at every epoch start delayed the ring polls (holes 4 -> 508, desyncs): sweep a 2 KiB
+     * slice per epoch instead, the whole region in ~28 epochs (~2 s). */
+    static uint32_t pos;   /* .bss (zero-init): an initialised static lands in the read-only image and faults */
+    if (pos < N3_TPL_LO || pos >= N3_TPL_HI) pos = N3_TPL_LO;
+    uint32_t end = pos + 2048u;
+    if (end > N3_TPL_HI) end = N3_TPL_HI;
+    const uint32_t start = pos;
+    pos = (end >= N3_TPL_HI) ? N3_TPL_LO : end;
+    for (uint32_t a = start; a < end; a += 4u) {
         const uint32_t w = REG32(a);
         if ((w >> 8) != 0x25u || w == w25) continue;
         if (REG32(a - 8u) != 0x780u || REG32(a - 4u) != 0x7c00u || (REG32(a + 4u) >> 8) != 0x2du ||
@@ -2144,7 +2160,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const int wait_win      = (flags & 1u) ? 1 : 0;
     const int decim2_bw     = (flags & 2u) ? 1 : 0;
     const int keep_dma_warm = (flags & 8u) ? 1 : 0;
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
     const int use_cp        = ((flags & 64u) && ((cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR)->cp_ready == CP_READY_MAGIC) ? 1 : 0;
 #else
     const int use_cp        = 0;
@@ -2155,8 +2171,8 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
 #else
     /* flag 32768: 20 MHz (bw=5) lag-2 discriminator, 15.36 MSPS out; flag 65536: ring in LK-SRAM (1 antenna) */
     const int one_ant       = (popcount4(ant_sel_to_mask(ant_sel)) == 1u) ? 1 : 0;
-    const int wide_lag2     = ((flags & 32768u) && one_ant && !decim2_bw) ? 1 : 0;
-    const int ring_lk       = ((flags & 65536u) && one_ant) ? 1 : 0;
+    const int wide_lag2     = ((flags & 32768u) && one_ant && !decim2_bw && !use_cp) ? 1 : 0;
+    const int ring_lk       = ((flags & 65536u) && one_ant && !use_cp) ? 1 : 0;
 #endif
     const int half_rate     = (decim2_bw || wide_lag2) ? 1 : 0;   /* 1 output byte per 2 ring samples */
     const int decim32_clr   = (!half_rate && !use_cp); /* 10.24M AP fallback when CP not active */
@@ -2180,6 +2196,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         g3_rfic_spi_write(0u, 0x7cu, (bw_code >> 16) & 0xffu);
 #ifndef TARGET_G3_1400
         g_n3_tpl_gain = 0x10000u | (bw_code & 0xffffu);
+#ifdef ENABLE_CP_OFFLOAD
+        if (use_cp) g_cp_need_reseed = 1u;
+#endif
 #endif
         bw_code = 0u;
     }
@@ -2192,6 +2211,8 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
 #ifdef TARGET_G3_1400
         g_warm_mean_abs  = 0u;  /* same as CMD_SET_RX_GAIN on G3 */
         g_cp_need_reseed = 1u;
+#elif defined(ENABLE_CP_OFFLOAD)
+        if (use_cp) g_cp_need_reseed = 1u;
 #endif
         /* N3: no reseed. The live DC (~128 samples) and envelope trackers follow the new level, and the
          * per-epoch envelope refresh below updates the status word the host AGC reads. */
@@ -2220,8 +2241,22 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
      * 1-2 torn lines per field even at -62 dB. Ring moved above them, inside the shared dump area
      * (ends 0x733b7000 < 0x733c0000). 0x117000 = 1,142,784 B (9.3 ms), a multiple of 96 and 256 B, and
      * larger than the 6 ms snap + 32768-sample lap margin. */
+    /* CP offload (ENABLE_CP_OFFLOAD, OpenN3Display GPL-3.0): CP reads SHARERAM via MPU R10
+     * (0x73200000..0x733bffff). 0x7330d000+ collides after ~3-4 s; with the zero-seize stub
+     * (0x73052e1c == 0xf0154620) redirecting stock RXDFE pointers to 0x73200000, 0x73240000..0x7330bfff
+     * (0x000cc000 B = 6.80 ms) is proven clean. Without the stub, stock RXDFE reaches 0x7329dfff, so
+     * stay in 0x732a0000..0x7330bfff (0x0006c000 B = 3.60 ms, exact multiple of 32/64/96/128/192/256/4096 B,
+     * 4 KiB guard below 0x7330d000). */
+#ifdef ENABLE_CP_OFFLOAD
+    const int n3_zs_stub     = (use_cp && REG32(0x73052e1cu) == 0xf0154620u) ? 1 : 0;
+    const uint32_t ring_base = use_cp ? (n3_zs_stub ? 0x73240000u : 0x732a0000u)
+                                      : (ring_lk ? LK_SRAM_RING_BASE : 0x732a0000u);
+    const uint32_t ring_len  = use_cp ? (n3_zs_stub ? 0x000cc000u : 0x0006c000u)
+                                      : (ring_lk ? LK_SRAM_RING_LEN : 0x00117000u);
+#else
     const uint32_t ring_base = ring_lk ? LK_SRAM_RING_BASE : 0x732a0000u;
     const uint32_t ring_len  = ring_lk ? LK_SRAM_RING_LEN : 0x00117000u;
+#endif
     g_dcf_lk = (uint32_t)ring_lk;
 #endif
     uint32_t ant_mask = ant_sel_to_mask(ant_sel);
@@ -2245,7 +2280,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const int dc_fit = (flags & 16384u) ? 1 : 0;   /* circle-fit DC (daemon set-dcfit): G3 CP, N3 1-ant */
     dcf_t dcf_a;
     dcf_reset(&dcf_a);
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
     dcf_t dcf_b;
     dcf_reset(&dcf_b);
     cp_ctrl_t *const cpc = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
@@ -2331,7 +2366,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         prev_wr   = (start_wr - ring_base) & ~31u;
         rd_off    = dual_mrc ? ((prev_wr >= 4096u) ? ((prev_wr - 4096u) & ~255u) : 0u) : 0u;
         dma_total = (prev_wr >= rd_off) ? (prev_wr - rd_off) : 0u;
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
         if (use_cp) {
             (void)cp_exec_job(CP_OP_RESET_STATE, 0u, 0u, 0u, 0u, 1u, NULL);
             g_cp_need_reseed = 1u;
@@ -2392,7 +2427,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
          * the stream's first seed forever (stuck at max gain). Re-measure the envelope of the newest 256
          * samples each warm epoch. Scratch DC outputs keep the FM DC tracking untouched; the value only
          * feeds the status word the host AGC reads. */
-        if (warm_ok && dc_seeded) {
+        if (warm_ok && dc_seeded && !use_cp) {
             uint32_t wr_now = REG32(base + 0x5cu);
             if (wr_now >= ring_base + seed_bytes && wr_now < ring_base + ring_len) {
                 uint32_t off = ((wr_now - ring_base) - seed_bytes) & ~31u;
@@ -2461,7 +2496,10 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const uint32_t fill_nom     = wide_lag2 ? 92160u : (decim2_bw ? 46080u : (use_cp ? 92160u : 61440u));
     /* overrun snap: 6 ms of a 15.36 MSPS 8 B ring in SHARERAM; 245760 B (2 ms, 1 ms at 20 MHz) in the
      * 512 KiB LK-SRAM ring. snap_out = the output bytes of those samples, emitted as fill. */
-    const uint32_t snap_bytes   = ring_lk ? 245760u : 737280u;
+    uint32_t snap_bytes         = ring_lk ? 245760u : 737280u;
+#if !defined(TARGET_G3_1400) && defined(ENABLE_CP_OFFLOAD)
+    if (use_cp) snap_bytes      = (ring_len >= 0x000c0000u) ? 245760u : 122880u;
+#endif
     const uint32_t snap_samps   = snap_bytes >> (dup2 ? 4u : 3u);
     const uint32_t snap_out     = half_rate ? (snap_samps >> 1) : (use_cp ? snap_samps : ((snap_samps / 3u) << 1));
     /* cycles of one ring lap: a poll gap longer than this loses a whole ring in the modulo arithmetic */
@@ -2472,7 +2510,11 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     uint32_t fill_pending = 0u, fill_at_total = 0u;
     /* snap above 6 ms + 4096 samples (latency cap), never past the 2.1 ms lap margin */
     uint32_t snap_at = snap_bytes + (4096u << samp_shift);
-    if (snap_at > ring_len - (32768u << samp_shift)) snap_at = ring_len - (32768u << samp_shift);
+    uint32_t lap_margin = 32768u << samp_shift;
+#if !defined(TARGET_G3_1400) && defined(ENABLE_CP_OFFLOAD)
+    if (use_cp && lap_margin > (ring_len >> 1)) lap_margin = ring_len >> 1;
+#endif
+    if (ring_len > lap_margin && snap_at > ring_len - lap_margin) snap_at = ring_len - lap_margin;
     int32_t  off_env = 0;
     int      off_env_ok = 0;
     if (warm_ok && !overruns) {   /* a seize can span the epoch boundary: continue the filler where it stopped */
@@ -2483,7 +2525,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         last_adv_c    = g_warm_gf[4];
     }
     while (produced < total_out_bytes) {
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
         /* publish a finished CP job's slot right away (also while waiting for samples) */
         if (cp_inflight && cpc->done_seq == cp_inflight) (void)cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs);
 #endif
@@ -2597,7 +2639,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         uint32_t avail_samps = avail >> samp_shift;
         if (fill_n) {
             /* no ring read this pass */
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
         } else if (cp_inflight && !dma_frozen && !capped && avail_samps < 4096u && avail_samps < rem_samps) {
             /* dc_fit pipeline: the CP is busy, let the next job grow to >= half a slot instead of queueing
              * a small one (each CP job has a fixed cost, and the CP alone runs at ~87 % of real time) */
@@ -2628,7 +2670,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         stalling = 0;
         uint32_t take = 0u;
         if (fill_n) {
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
             /* the fill may complete a slot: the CP job before it must be published first */
             if (!cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs)) { dma_frozen = 1; break; }
 #endif
@@ -2676,7 +2718,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             n_out = fill_n;
             fill_pending -= fill_n;
         } else
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
         if (use_cp) {
             uint32_t cpf = CP_FLG_CLICK_BLANK |
                            (dual_mrc ? CP_FLG_DUAL_MRC : 0u) |
@@ -2773,7 +2815,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             g_tx_len[slot] = tx_fill;
             __asm__ volatile("dmb sy\n\t" ::: "memory");
             tx_slot_seq++;
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
             if (cp_inflight) cp_pub = tx_slot_seq;   /* published once the CP job is done */
             else
 #endif
@@ -2794,7 +2836,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         }
     }
 
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
     /* the last CP job: its output must be in place before the tail / the next stream touches the slots */
     if (!cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs)) dma_frozen = 1;
 #endif
@@ -2864,7 +2906,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     } else {
         rxdfe_stop_dma(base);
         g_warm_ctl = 0u;
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
         if (use_cp) cp_idle_hint();
 #endif
     }
@@ -3492,8 +3534,8 @@ static void odji_sdr_task(void *arg)
             res[0] = 0u; res[1] = 0u; res[2] = 0u; res[3] = 0u;
             uint32_t st = g3_set_rx_gain(req->a0, req->a1, res);
             g_warm_mean_abs = 0u; /* warm DC/envelope are for the old gain: reseed next epoch */
-#ifdef TARGET_G3_1400
-            g_cp_need_reseed = 1u; /* CP offload exists on G3 only */
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
+            g_cp_need_reseed = 1u;
 #endif
             send_rsp(opened, CMD_SET_RX_GAIN, st, res, sizeof(res));
 #else

@@ -22,6 +22,15 @@
 #define CP_IDLE_ORIG_WORD   0xe7fdbf30u   /* wfi; b.n .-2 */
 #define CP_IDLE_BRANCH_WORD 0xb9f2f06au   /* b.w 0x6e500  */
 
+/* DJI Goggles N3 (e3t_zv300, fw 01.00.0900) CP idle redirect (OpenN3Display, GPL-3.0):
+ * 2-byte aligned wfi; b.n .-2 at 0x70003bc6 -> b.w 0x0006e500 (hw1=0xf06a, hw2=0xbc9b). */
+#define CP_N3_IDLE_PATCH_ADDR1 0x70003bc4u
+#define CP_N3_IDLE_ORIG_WORD1  0xbf30ff2bu
+#define CP_N3_IDLE_PATCH_WORD1 0xf06aff2bu
+#define CP_N3_IDLE_PATCH_ADDR2 0x70003bc8u
+#define CP_N3_IDLE_ORIG_WORD2  0x0000e7fdu
+#define CP_N3_IDLE_PATCH_WORD2 0x0000bc9bu
+
 #define CP_CTRL_ADDR        0x611ff000u
 #define CP_CTRL_MAGIC       0x31485043u   /* 'CPH1' — AP armed control block */
 #define CP_READY_MAGIC      0x59445243u   /* 'CRDY' — CP hook booted & ready */

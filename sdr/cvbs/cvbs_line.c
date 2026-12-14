@@ -337,8 +337,10 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
             ema = 0;
             if (burst_axis(d, lam + 1, &r1, &i1, &s1) && burst_axis(d, lam + 2, &r2, &i2, &s2) &&
                 cosang(br, bi, r1, i1) > 0.94f && cosang(br, bi, r2, i2) > 0.94f) {
-                float sr = br + r1 + r2, si = bi + i1 + i2, k = rm / (m_sqrtf(sr * sr + si * si) + 1e-12f);
-                d->ref_re = sr * k; d->ref_im = si * k;          /* step: new direction, same magnitude */
+                float sr = br + r1 + r2, si = bi + i1 + i2;
+                /* step: the three agreeing bursts' mean. Keeping the old magnitude froze a shrunken one after
+                 * drift, and the |ref|/|burst| killer then held colour off at full burst (clr=0, burst 50-82%). */
+                d->ref_re = sr * (1.0f / 3.0f); d->ref_im = si * (1.0f / 3.0f);
                 d->burst_rej = 0;
             } else {
                 d->burst_rej++;
@@ -350,11 +352,15 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
             d->burst_rej = 0;
         }
         d->ref_mag = 0.85f * d->ref_mag + 0.15f * bmag;
+        {   /* killer evidence: does this line's burst agree with the reference? (G3/AnalG3N style pairwise check) */
+            const float c = cosang(br, bi, d->ref_re, d->ref_im);
+            d->agree = 0.85f * d->agree + 0.15f * (c > 0.0f ? c : 0.0f);
+        }
     }
     float rmag = m_sqrtf(d->ref_re * d->ref_re + d->ref_im * d->ref_im);
-    float norm = rmag / ((float)S->burst_amp * span), coh = d->ref_mag > 0.0f ? rmag / d->ref_mag : 0.0f;
-    if (!d->color_on && norm > 0.30f && coh > 0.70f) d->color_on = 1;
-    if (d->color_on && (norm < 0.18f || coh < 0.45f)) d->color_on = 0;
+    float norm = rmag / ((float)S->burst_amp * span), coh = d->agree;
+    if (!d->color_on && norm > 0.22f && coh > 0.70f) d->color_on = 1;
+    if (d->color_on && (norm < 0.10f || coh < 0.40f)) d->color_on = 0;
     d->st.burst = norm;
     d->st.color = d->color_on;
     rc->color = a && d->cfg.mode == CVBS_MODE_COLOR && d->color_on && S->fsc + 0.6e6 < 0.5 * (double)d->cfg.fs;
@@ -363,6 +369,7 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
     rc->rim = d->ref_im / rmag;
     float g = (float)S->burst_amp * span / rmag;
     if (g > 4.0f) g = 4.0f;
+    if (S->id != CVBS_PAL) g *= 1.0f / (1.0f - 0.075f);   /* NTSC 7.5 IRE setup: luma span shrinks by 0.925 (render) */
     g *= (float)(d->cfg.sat_pct > 0 ? d->cfg.sat_pct : 60) * 0.01f;   /* standard level looks garish on FPV cameras */
     if (S->id != CVBS_PAL && d->cfg.ntsc_vsign < 0) sw = -1.0f;
     rc->gu = -2.0f * g / span;
@@ -375,7 +382,7 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
 #ifndef LUMA_C
 #define LUMA_C 4.0f                                         /* luma [1 C 1] / (C + 2) */
 #endif
-#define CORE2 (0.03f * 0.03f)
+#define CORE2 (0.015f * 0.015f)   /* was 0.03^2: with the ACC it cored mid colours to a third (G3 has no coring) */
 
 /* single precision: any CPU */
 #if defined(__aarch64__)
@@ -386,7 +393,7 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
             const float32x4_t k255 = vdupq_n_f32(255.0f), half = vdupq_n_f32(0.5f);\
             for (; i + 4 <= CH; i += 4) {\
                 float32x4_t y = vmulq_f32(vsubq_f32(vld1q_f32(Y + i), vbl), vinv);\
-                float32x4_t sat = vmulq_f32(vminq_f32(vmaxq_f32(vmulq_n_f32(vsubq_f32(vdupq_n_f32(1.04f), y), 1.0f / 0.12f), z), one),\
+                float32x4_t sat = vmulq_f32(vminq_f32(vmaxq_f32(vmulq_n_f32(vsubq_f32(vdupq_n_f32(1.10f), y), 1.0f / 0.12f), z), one),\
                                             vminq_f32(vmaxq_f32(vmulq_n_f32(y, 1.0f / 0.05f), z), one));\
                 float32x4_t r0 = vld1q_f32(U + i), i0 = vld1q_f32(V + i);\
                 float32x4_t uu = vmulq_f32(vmulq_n_f32(sat, gu), vfmaq_n_f32(vmulq_n_f32(r0, rre), i0, rim));\
@@ -427,7 +434,7 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
             const float16_t hgu = (float16_t)gu, hgv = (float16_t)gv, hre = (float16_t)rre, him = (float16_t)rim; \
             for (; i + 8 <= CH; i += 8) { \
                 float16x8_t y = vmulq_f16(vsubq_f16(vld1q_f16((const float16_t *)(Y + i)), vbl), vinv); \
-                float16x8_t sat = vmulq_f16(vminq_f16(vmaxq_f16(vmulq_n_f16(vsubq_f16(vdupq_n_f16(1.04f), y), (float16_t)(1.0f / 0.12f)), z), one), \
+                float16x8_t sat = vmulq_f16(vminq_f16(vmaxq_f16(vmulq_n_f16(vsubq_f16(vdupq_n_f16(1.10f), y), (float16_t)(1.0f / 0.12f)), z), one), \
                                             vminq_f16(vmaxq_f16(vmulq_n_f16(y, (float16_t)(1.0f / 0.05f)), z), one)); \
                 float16x8_t r0 = vld1q_f16((const float16_t *)(U + i)), i0 = vld1q_f16((const float16_t *)(V + i)); \
                 float16x8_t uu = vmulq_f16(vmulq_n_f16(sat, hgu), vfmaq_n_f16(vmulq_n_f16(r0, hre), i0, him)); \

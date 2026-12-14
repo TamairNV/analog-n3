@@ -268,7 +268,18 @@ cmd_setup() {
             PROFILE_NAME="Goggles 3"
             ;;
         e3t_zv300)
-            HOOK_BIN="$VENDOR_ODJI/s2_ap_hook.bin"
+            HOOK_BIN=""
+            if [ -f "$ODJI_DIR/n3_cp" ]; then
+                for p in "$VENDOR_ODJI/s2_ap_hook_cp.bin" "$ODJI_DIR/s2_ap_hook_cp.bin" "/data/local/tmp/s2_ap_hook_cp.bin"; do
+                    if [ -f "$p" ]; then HOOK_BIN="$p"; break; fi
+                done
+                if [ -n "$HOOK_BIN" ]; then
+                    log_msg "N3CP using CP-enabled AP hook: $HOOK_BIN"
+                else
+                    log_msg "N3CP warning: s2_ap_hook_cp.bin not found, falling back to s2_ap_hook.bin"
+                fi
+            fi
+            [ -n "$HOOK_BIN" ] || HOOK_BIN="$VENDOR_ODJI/s2_ap_hook.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="$ODJI_DIR/s2_ap_hook.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="/data/local/tmp/s2_ap_hook.bin"
             OMC_CHECK_ADDR="0x88c"
@@ -558,6 +569,66 @@ cmd_setup() {
                     d="$(lk_send_cmd "dw $a" 250000 | tr '\r\n' '  ')"
                     log_msg "N3DIAG dw $a: $d"
                 done
+            fi
+            # Opt-in N3 0900 624 MHz CP 15.36 MSPS DSP offload hook (touch $ODJI_DIR/n3_cp).
+            # Ported from OpenN3Display (nitinbngowda, GPL-3.0). Loads s2_cp_hook_n3.bin into volatile
+            # CP ITCM (0x7006e500..0x7006ffff) and redirects CP FreeRTOS Idle at 0x70003bc6 (wfi; b.n .-2)
+            # to b.w 0x0006e500 (0x70003bc4: bf30ff2b -> f06aff2b, 0x70003bc8: 0000e7fd -> 0000bc9b).
+            # Strictly guarded: BOTH original words must read back exact via dw before ANY write is issued.
+            if [ -f "$ODJI_DIR/n3_cp" ]; then
+                N3_CP_BIN="$VENDOR_ODJI/s2_cp_hook_n3.bin"
+                [ -f "$N3_CP_BIN" ] || N3_CP_BIN="$ODJI_DIR/s2_cp_hook_n3.bin"
+                [ -f "$N3_CP_BIN" ] || N3_CP_BIN="/data/local/tmp/s2_cp_hook_n3.bin"
+                if [ ! -f "$N3_CP_BIN" ]; then
+                    log_msg "N3CP skipped: s2_cp_hook_n3.bin not found"
+                else
+                    cp_sz="$(stat -c %s "$N3_CP_BIN" 2>/dev/null || echo 0)"
+                    if [ "$cp_sz" -lt 128 ] || [ "$cp_sz" -gt 6912 ]; then
+                        log_msg "N3CP skipped: invalid hook size ($cp_sz B, need 128..6912)"
+                    else
+                        cp_w1="$(lk_send_cmd "dw 0x70003bc4 1" 250000)"
+                        if ! printf '%s' "$cp_w1" | grep -qi "bf30ff2b"; then
+                            lk_sync_prompt >/dev/null 2>&1 || true
+                            cp_w1="$(lk_send_cmd "dw 0x70003bc4 1" 250000)"
+                        fi
+                        cp_w2="$(lk_send_cmd "dw 0x70003bc8 1" 250000)"
+                        if ! printf '%s' "$cp_w2" | grep -qi "0000e7fd"; then
+                            lk_sync_prompt >/dev/null 2>&1 || true
+                            cp_w2="$(lk_send_cmd "dw 0x70003bc8 1" 250000)"
+                        fi
+                        cp_w1_log="$(printf '%s' "$cp_w1" | tr '\r\n' '  ')"
+                        cp_w2_log="$(printf '%s' "$cp_w2" | tr '\r\n' '  ')"
+                        log_msg "N3CP pre-check: 0x70003bc4=[$cp_w1_log] 0x70003bc8=[$cp_w2_log]"
+                        if printf '%s' "$cp_w1" | grep -qi "bf30ff2b" && printf '%s' "$cp_w2" | grep -qi "0000e7fd"; then
+                            popup_set "SETUP" "83" "SETTING UP ANALOG RF..." "LOADING N3 624 MHZ CP DSP HOOK"
+                            cp_copy_sz=$(( (cp_sz + 31) & ~31 ))
+                            cp_copy_hex="$(printf '0x%x' "$cp_copy_sz")"
+                            log_msg "N3CP fbdownload $N3_CP_BIN (${cp_sz}B -> $cp_copy_hex)"
+                            cp_dl="$(DIE_PROBE_ALLOW_SEND=1 "$DIE_PROBE" "$lk_node" fbdownload "$N3_CP_BIN" 2>&1)"
+                            case "$cp_dl" in
+                                *OKAY*)
+                                    lk_sync_prompt >/dev/null 2>&1 || true
+                                    log_msg "N3CP mc 0x61128000 -> 0x7006e500 ($cp_copy_hex)"
+                                    lk_send_cmd "mc 0x61128000 0x7006e500 $cp_copy_hex" 250000 >/dev/null
+                                    log_msg "N3CP zero control block 0x611ff000 / 0x611ff050 / 0x611ff054"
+                                    lk_send_cmd "mw 0x611ff000 0x00000000" 60000 >/dev/null
+                                    lk_send_cmd "mw 0x611ff050 0x00000000" 60000 >/dev/null
+                                    lk_send_cmd "mw 0x611ff054 0x00000000" 60000 >/dev/null
+                                    log_msg "N3CP patch idle 0x70003bc4<-0xf06aff2b 0x70003bc8<-0x0000bc9b"
+                                    lk_send_cmd "mw 0x70003bc4 0xf06aff2b" 150000 >/dev/null
+                                    lk_send_cmd "mw 0x70003bc8 0x0000bc9b" 150000 >/dev/null
+                                    cp_rb="$(lk_send_cmd "dw 0x70003bc4 2" 200000 | tr '\r\n' '  ')"
+                                    log_msg "N3CP staged OK (${cp_sz}B -> 0x7006e500); idle readback: $cp_rb"
+                                    ;;
+                                *)
+                                    log_msg "N3CP warning: fbdownload failed ($cp_dl), no CP writes performed, using AP fallback"
+                                    ;;
+                            esac
+                        else
+                            log_msg "N3CP skipped: original idle words mismatch (expected bf30ff2b / 0000e7fd), no writes performed"
+                        fi
+                    fi
+                fi
             fi
         fi
         log_msg "L1C Band 4 expanded to 5470.5-5969.5 MHz"
