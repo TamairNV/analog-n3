@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cvbs.h"
+#include "cvbs_int.h"
 
 #define RING (1u << 20)
 static uint8_t ring[RING];
@@ -184,7 +185,7 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
 
 /* ---------------------------------------------------------------- checks on each field */
 
-typedef struct { const gen_t *g; int checked; double bar_err, grad_err, step_x; int nstep; double cgain, chue; int nc; } chk_t;
+typedef struct { const gen_t *g; int checked; double bar_err, grad_err, step_x; int nstep; double cgain, chue; int nc; double js, jss; int jn, jtorn; double gs, gss; int gn; } chk_t;
 
 static void px(uint32_t p, float *r, float *gg, float *b) { *r = (p >> 16 & 255) / 255.0f; *gg = (p >> 8 & 255) / 255.0f; *b = (p & 255) / 255.0f; }
 
@@ -238,6 +239,22 @@ static void check_field(const cvbs_t *d, int idx, void *ctx)
             nr += du * tu + dv * tv; ni += dv * tu - du * tv; dd += tu * tu + tv * tv;
         }
         c->cgain += sqrt(nr * nr + ni * ni) / dd; c->chue += atan2(ni, nr) * 180 / M_PI; c->nc++;
+    }
+    {   /* grid timing error at the newest fit point vs the generator's true line start (sweep) */
+        const double Lsec = 1.0 / c->g->S->fh, tsec = d->ga / c->g->fs + 3e-3;
+        double ph = fmod(tsec, Lsec) / Lsec;
+        if (ph > 0.5) ph -= 1.0;
+        const double e = ph * Lsec * c->g->fs;   /* samples */
+        c->gs += e; c->gss += e * e; c->gn++;
+    }
+    for (int y0 = rows / 3 + 3; y0 + 32 <= rows - 3; y0 += 32) {   /* step position per 8-row block (area estimate):
+                                                                  * per-row pixel noise averages out, timing errors
+                                                                  * of the grid (strip-wise) stay */
+        double area = 0;
+        for (int yy = y0; yy < y0 + 32; yy++)
+            for (int x = 440; x < 520; x++) { float r, gg, bb; px(fb[yy * 640 + x], &r, &gg, &bb); area += (gg - 0.2) / 0.6; }
+        double pos = 520.0 - area / 32.0, e = pos - 480.0;
+        c->js += e; c->jss += e * e; c->jn++; c->jtorn += fabs(e) > 1.0;
     }
     int y = rows - 10;                                      /* 50 % crossing of the step */
     for (int x = 440; x < 520; x++) {
@@ -316,6 +333,19 @@ static void check_freeze(const cvbs_t *d, int idx, void *ctx)
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "sweep")) {           /* weak-signal sweep at the N3's 10.24 MSPS: lock and line jitter */
+        const double cn[] = { 20, 16, 13, 11, 10, 9, 8, 7 };
+        for (int i = 0; i < 8; i++) {
+            gen_t g = { &CVBS_STD_NTSC_M, 10.24e6, cn[i], 0.6, 0, 0 };
+            chk_t c = { &g, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            run_t r = run(&g, (long)(0.5 * 10.24e6), check_field, &c);
+            double m = c.jn ? c.js / c.jn : 0, sd = c.jn ? sqrt(c.jss / c.jn - m * m) : 0;
+            double gm = c.gn ? c.gs / c.gn : 0, gsd = c.gn ? sqrt(c.gss / c.gn - gm * gm) : 0;
+            printf("CNR %4.1f dB  fields %2d conc %5.1f%%  step rms %5.2f px  grid rms %5.2f px (%d)\n",
+                   cn[i], r.fields, 100 * r.conc, sd, gsd * 640.0 / (52.6e-6 * g.fs), c.gn);
+        }
+        return 0;
+    }
     g_verbose = argc > 1 ? atoi(argv[1]) : 0;
     if (g_verbose) setvbuf(stdout, 0, _IONBF, 0);
     test_standard("NTSC clean", &CVBS_STD_NTSC_M, 0, 0);
