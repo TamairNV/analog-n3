@@ -4808,7 +4808,9 @@ int c_main(int argc, char **argv)
             }
             if (g_ring_lk && !cp_on && asel < 4u) fm_flags |= FM_FLAG_RING_LK;
             if (!is_probe && g_gapfill) fm_flags |= FM_FLAG_GAP_FILL;
-            if (!is_probe && g_dcfit)   fm_flags |= FM_FLAG_DC_FIT;
+            /* CP: the AP-side circle fit runs on uncached SHARERAM and holds back 4096 samples per job: ~2x the
+             * M7 lag and half the CP overruns (2026-12-14, OpenN3Display defaults it off too) */
+            if (!is_probe && g_dcfit && !cp_on) fm_flags |= FM_FLAG_DC_FIT;
             if (g_bigreq)               fm_flags |= FM_FLAG_BIGREQ;
             if (worker_ok && is_probe) {
                 /* Ultra-fast 4 ms 4-antenna simultaneous RF+FM-SNR diversity blitz probe!

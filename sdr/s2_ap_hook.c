@@ -343,7 +343,7 @@ static int usb_send_all(void *dev, const uint8_t *src, uint32_t len);
 static int send_rsp(void *dev, uint32_t cmd, uint32_t status,
                     const void *payload, uint32_t len);
 
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
 /* usb0bulk10 TX request pool upgrade (ported from djAI, MIT; same G3 AP firmware: DEV_READ / DEV_WRITE match).
  * The stock bulk write memcpys into pooled 2 KiB requests and queues each one separately (~20 M7 cycles/byte).
  * Re-pointing the pooled requests to 24 KiB buffers cuts the request count 12x.
@@ -351,8 +351,13 @@ static int send_rsp(void *dev, uint32_t cmd, uint32_t status,
  *   req[0] = buf, req[2] = capacity (stock 0x800), req[3] = len;  pool_put(req) @0x21ca8 */
 typedef void *(*usb_pool_get_fn)(void *pool, uint32_t tmo_ms);
 typedef void  (*usb_pool_put_fn)(void *req);
+#ifdef TARGET_G3_1400
 #define USB_POOL_GET     ((usb_pool_get_fn)0x00021bd9u)
 #define USB_POOL_PUT     ((usb_pool_put_fn)0x00021ca9u)
+#else   /* N3 01.00.0900 (verified by OpenN3Display, f_bulk write @0xb138) */
+#define USB_POOL_GET     ((usb_pool_get_fn)0x000279dfu)
+#define USB_POOL_PUT     ((usb_pool_put_fn)0x00027aafu)
+#endif
 #define USB_REQ_STOCK_SZ 0x800u
 #define USB_REQ_BIG_N    4u            /* 96 KiB: what the hook's 512 KiB .bss has left */
 #define USB_REQ_BIG_SZ   24576u        /* 3 x 8 KiB TX slots, a multiple of the 1024 B SS packet */
@@ -408,7 +413,7 @@ static void odji_usb_tx_task(void *arg)
             uint32_t max_b = TX_RING_SLOTS - slot;
             if (avail < max_b) max_b = avail;
             uint32_t cap = 8u;
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
             if (g_usb_req_big_used != 0u) cap = USB_REQ_BIG_SZ / TX_SLOT_BYTES;   /* one big request per DEV_WRITE */
 #endif
             if (max_b > cap) max_b = cap;
@@ -2379,7 +2384,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     uint32_t stalls     = 0u;
     int      dma_frozen = 0;
 
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
     if (flags & 4096u) usb_tx_pool_upgrade(dev);   /* bit 12: 24 KiB USB TX requests (see usb_tx_pool_upgrade) */
 #endif
     /* Always stream via overlapped 8 KiB USB3 TX ring (odji_usb_tx_task) for both streaming & one-shot! */
@@ -2427,7 +2432,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
          * the stream's first seed forever (stuck at max gain). Re-measure the envelope of the newest 256
          * samples each warm epoch. Scratch DC outputs keep the FM DC tracking untouched; the value only
          * feeds the status word the host AGC reads. */
-        if (warm_ok && dc_seeded && !use_cp) {
+        /* CP too: its level (live_mean_abs from the CP jobs) is on another scale, and the host AGC tuned
+         * on this raw reading hunted across 12 indices with CP on (2026-12-14). */
+        if (warm_ok && dc_seeded) {
             uint32_t wr_now = REG32(base + 0x5cu);
             if (wr_now >= ring_base + seed_bytes && wr_now < ring_base + ring_len) {
                 uint32_t off = ((wr_now - ring_base) - seed_bytes) & ~31u;
@@ -2513,6 +2520,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     uint32_t lap_margin = 32768u << samp_shift;
 #if !defined(TARGET_G3_1400) && defined(ENABLE_CP_OFFLOAD)
     if (use_cp && lap_margin > (ring_len >> 1)) lap_margin = ring_len >> 1;
+    /* CP: the 1 ms yields and TX preemption put m7lag at ~1 ms; snapping at 1.27 ms dropped samples on
+     * every yield. Let the backlog run to the lap margin before snapping. */
+    if (use_cp && ring_len > lap_margin) snap_at = ring_len - lap_margin;
 #endif
     if (ring_len > lap_margin && snap_at > ring_len - lap_margin) snap_at = ring_len - lap_margin;
     int32_t  off_env = 0;
