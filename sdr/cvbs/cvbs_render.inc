@@ -13,10 +13,18 @@
 
 /* Luma softening: FM noise rises with frequency (triangular), so the top of the luma band is mostly noise on
  * real links; [1 4 1] / 6 (-3 dB at 3.9 MHz) matches the edge sharpness of the original decoder. y[-3 .. CH+2]. */
-RATTR static inline void soften_(const CF *y, CF *Y)
+/* Sharpness (cfg.sharp_pct) blends it with a 5-tap mid-band boost [k2 k1 k0 k1 k2]: +1.7 dB at 2..3 MHz, 0 dB at
+ * DC and ~-2 dB at Nyquist (6 MHz on the 640 px grid), so detail gains without lifting the top-octave noise. The
+ * 2 guard pixels each side (only the chroma step test reads them) keep the 3-tap filter: y[-3 .. CH+2] as before. */
+RATTR static inline void soften_(const CF *y, CF *Y, const float *sk)
 {
     const CF n = (CF)(1.0f / (LUMA_C + 2.0f)), c = (CF)LUMA_C;
-    for (int i = -2; i < CH + 2; i++) Y[i] = n * (y[i - 1] + c * y[i] + y[i + 1]);
+    Y[-2] = n * (y[-3] + c * y[-2] + y[-1]);
+    Y[-1] = n * (y[-2] + c * y[-1] + y[0]);
+    Y[CH] = n * (y[CH - 1] + c * y[CH] + y[CH + 1]);
+    Y[CH + 1] = n * (y[CH] + c * y[CH + 1] + y[CH + 2]);
+    const CF k0 = (CF)sk[0], k1 = (CF)sk[1], k2 = (CF)sk[2];
+    for (int i = 0; i < CH; i++) Y[i] = k0 * y[i] + k1 * (y[i - 1] + y[i + 1]) + k2 * (y[i - 2] + y[i + 2]);
 }
 
 RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uint32_t *dst, uint8_t *yh, int tnr)
@@ -30,6 +38,13 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
     const float setup = S->id == CVBS_PAL ? 0.0f : 0.075f;
     const CF inv = (CF)(1.0f / ((1.0f - setup) * spanf)), bl = (CF)(d->blank + setup * spanf);
     const int color = rc->color;
+    float sk[3];
+    {   /* luma kernel: t = 0 -> [1 4 1]/6, t = 1 -> mid-band boost (see soften_) */
+        const float t = (float)d->cfg.sharp_pct * 0.01f;
+        sk[0] = (1.0f - t) * (4.0f / 6.0f) + t * 1.079f;
+        sk[1] = (1.0f - t) * (1.0f / 6.0f) + t * 0.050f;
+        sk[2] = t * -0.0895f;
+    }
     /* comb: 3-line where both neighbours match, else the matching 2-line, else 1-D (band-pass alone). Match: the
      * line difference with the subcarrier notched out, over 3 px. Missing neighbour: an infinite mismatch. */
     const float *u = up ? up->px + PXO : a->px + PXO, *w = dn ? dn->px + PXO : a->px + PXO;
@@ -85,7 +100,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
                 wi[i] = -v * (CF)ls[i];
                 yr[i] = s[i] - v - (c1 - kw[i]) * (c[i] - v);
             }
-            soften_(yr, Y);
+            soften_(yr, Y, sk);
             if (x0 == 0) Y[-2] = Y[-1] = huge;               /* no chroma in the 2 edge pixels (step test below) */
             if (x0 + CH == CVBS_W) Y[CH] = Y[CH + 1] = huge;
             /* chroma low-pass [1 2 3 4 3 2 1] / 16 (kills the 2 fsc image, which the pixel rate folds to 3.5..5 MHz),
@@ -107,7 +122,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
                 V[i] = at * (wi[i - 3] + wi[i + 3] + c2f * (wi[i - 2] + wi[i + 2]) + c3f * (wi[i - 1] + wi[i + 1]) + c4f * wi[i]);
             }
         } else {
-            soften_(s, Y);
+            soften_(s, Y, sk);
             for (int i = 0; i < CH; i++) U[i] = V[i] = c0;
         }
         if (yh) {

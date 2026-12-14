@@ -754,6 +754,7 @@ static u8  g_cvbs_mem[CVBS_STATE_BYTES] __attribute__((aligned(64)));
 #define g_cv ((cvbs_t *)g_cvbs_mem)
 static int g_cv_inited;
 static u32 g_cv_fs;
+static int g_sharp_pct = 60;         /* analog.cmd set-sharp / analog.conf luma_sharp=: luma detail, see cvbs.h */
 static int g_sat_pct = 60;            /* analog.cmd set-sat: colour saturation, % of the standard level */
 /* analog.cmd "set-clickmed off|3|5|auto [t3 t5]": decoder FM click filter (cvbs_cfg_t.click_med). Auto switches to
  * a median of 3 / 5 samples above t3 / t5 clicks per 10000 samples (weak signal: ~+2.5-3 dB offline). */
@@ -2160,6 +2161,9 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
                 int v = parse_dec(dv);
                 if (v >= 0 && v <= 3) __atomic_store_n(&g_deinterlace, v, __ATOMIC_RELAXED);
             }
+        } else if (starts_with(line, "luma_sharp=")) {
+            s32 sp = parse_dec(line + 11);
+            g_sharp_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
         } else if (starts_with(line, "color_sat=")) {
             s32 sp = parse_dec(line + 10);
             g_sat_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
@@ -3425,6 +3429,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.parfor     = g_par_ok ? parfor_dispatch : NULL;
     c.no_tnr     = 0;
     c.sat_pct    = g_sat_pct;
+    c.sharp_pct  = g_sharp_pct;
     c.fp16       = g_fp16_on && cpu_has_fp16();
     c.click_med  = g_click_med;
     c.cm_t3      = g_cm_t3;
@@ -4606,6 +4611,10 @@ int c_main(int argc, char **argv)
                             q = buf_str(q, " t5="); q = buf_u64(q, (u64)g_cm_t5);
                             q = buf_str(q, "\n"); *q = 0;
                             out_str(cb);
+                        } else if (starts_with(line, "set-sharp ")) {
+                            s32 sp = parse_dec(line + 10);
+                            g_sharp_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
+                            if (g_cv_inited) cvbs_set_sharp(g_cv, g_sharp_pct);
                         } else if (starts_with(line, "set-sat ")) {
                             s32 sp = parse_dec(line + 8);
                             g_sat_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;

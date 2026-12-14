@@ -64,7 +64,7 @@ int main(int argc, char **argv)
 {
     if (argc < 3) { fprintf(stderr, "usage: %s in.bbd outdir [-n N] [-s first] [-d deint] [-m] [-t] [-D] [-H] [-S sat%%] [-f fs_hz] [-M 0|3|5|-1] [-T t3 t5]\n", argv[0]); return 1; }
     unsigned fs_hz = 15360000u;   /* -f: input rate (N3 AP path: 10240000) */
-    int nwrite = 8, first = 0, deint = 0, mono = 0, deadline = 0, no_tnr = 0, sat = 0, fp16 = 0;   /* -D: close a field early while the head is in a hole, as the daemon's deadline does */
+    int nwrite = 8, first = 0, deint = 0, mono = 0, deadline = 0, no_tnr = 0, sat = 0, fp16 = 0, sharp = 0;   /* -D: close a field early while the head is in a hole, as the daemon's deadline does */
     int click_med = 0, cm_t3 = 30, cm_t5 = 100;   /* -M / -T: FM click filter (cvbs_cfg_t.click_med) */
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "-n") && i + 1 < argc) nwrite = atoi(argv[++i]);
@@ -74,6 +74,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-N")) no_tnr = 1;
         else if (!strcmp(argv[i], "-H")) fp16 = 1;   /* half-precision render (CPU must have FEAT_FP16) */
         else if (!strcmp(argv[i], "-S") && i + 1 < argc) sat = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-K") && i + 1 < argc) sharp = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-f") && i + 1 < argc) fs_hz = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "-t")) g_wall = 1;
         else if (!strcmp(argv[i], "-D")) deadline = 1;
@@ -112,6 +113,7 @@ int main(int argc, char **argv)
     cfg.no_tnr = no_tnr;
     cfg.fp16 = fp16;
     cfg.sat_pct = sat;
+    cfg.sharp_pct = sharp;
     cfg.click_med = click_med;
     cfg.cm_t3 = cm_t3;
     cfg.cm_t5 = cm_t5;

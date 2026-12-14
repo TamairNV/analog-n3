@@ -342,3 +342,8 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     d->strip = k + 1;
     if (d->strip == CVBS_STRIPS) close_field(d, o), o->rows_from = r0;
 }
+
+void cvbs_set_sharp(cvbs_t *d, int pct)
+{
+    d->cfg.sharp_pct = pct < 0 ? 0 : pct > 200 ? 200 : pct;
+}
