@@ -466,6 +466,11 @@ cmd_setup() {
             # its (([r4+4]/10) % 48) >> 4 phase changes, giving the ~507 ms dead phase. Turning
             # "beq 0x73029e34" at 0x73029db0 into "b 0x73029e54" always takes the keep-open path.
             # Written only if the exact stock word is present; RAM only, undone by a radio reset.
+            # A/B flags (bench only, all off by default; see n3-port-kit AB0..AB4, ABC, ABX): $ODJI_DIR/n3_ab_no_hold skips
+            # this search-hold, so the resefsew/AnalG3N patches below can be tested on their own.
+            if [ -f "$ODJI_DIR/n3_ab_no_hold" ]; then
+                log_msg "N3AB search-hold skipped (n3_ab_no_hold)"
+            else
             pre_hold="$(lk_send_cmd "dw 0x73029db0 1" 200000)"
             if printf '%s' "$pre_hold" | grep -qi "7320d040"; then
                 lk_send_cmd "mw 0x73029db0 0x7320e050" 60000 >/dev/null
@@ -473,6 +478,29 @@ cmd_setup() {
             else
                 log_msg "N3 L1C2 search-hold skipped: unexpected word at 0x73029db0 ($pre_hold)"
             fi
+            fi
+            # A/B: two N3 0900 RAM patches from github.com/resefsew/AnalG3N (GPL-3, loader/assets/payload/n3/
+            # s2_rf_switch.sh n3_profile_one + Keep2). Untested by us; each written only if the exact stock word
+            # is there, then read back. RAM only, undone by a radio reset like everything else here.
+            #   n3_ab_profile1: L1C2 0x73029c64 7ba29906 -> 22019906 (ldrb r2,[r4,#14] -> movs r2,#1: profile 1)
+            #   n3_ab_keep2:    L1C  0x710383ec 2104d015 -> 2104d001 (beq +0x2a -> beq +2: skips movs r1,#4; strb)
+            n3_ab_patch() { # name addr stock new
+                ab_pre="$(lk_send_cmd "dw $2 1" 200000)"
+                if printf '%s' "$ab_pre" | grep -qi "$3"; then
+                    lk_send_cmd "mw $2 0x$4" 60000 >/dev/null
+                    ab_post="$(lk_send_cmd "dw $2 1" 200000)"
+                    if printf '%s' "$ab_post" | grep -qi "$4"; then
+                        log_msg "N3AB $1 applied ($2: $3 -> $4)"
+                    else
+                        log_msg "N3AB $1 write NOT verified at $2 ($ab_post)"
+                    fi
+                else
+                    log_msg "N3AB $1 skipped: unexpected word at $2 ($ab_pre)"
+                fi
+            }
+            [ -f "$ODJI_DIR/n3_ab_profile1" ] && n3_ab_patch profile1 0x73029c64 7ba29906 22019906
+            [ -f "$ODJI_DIR/n3_ab_keep2" ] && n3_ab_patch keep2 0x710383ec 2104d015 2104d001
+            log_msg "N3AB arm: no_hold=$([ -f "$ODJI_DIR/n3_ab_no_hold" ] && echo 1 || echo 0) profile1=$([ -f "$ODJI_DIR/n3_ab_profile1" ] && echo 1 || echo 0) keep2=$([ -f "$ODJI_DIR/n3_ab_keep2" ] && echo 1 || echo 0)"
             # N3 0900 6 ms seize fix (0x73052e1c f0084620 -> f008e001) is NOT applied here: in place before the
             # first tune it parks the stock search and the tune never locks (status 0xe0000003). s2_sdr_daemon
             # applies it after a locked tune (seize_apply) when $ODJI_DIR/n3_seize_fix exists.
