@@ -268,7 +268,18 @@ cmd_setup() {
             PROFILE_NAME="Goggles 3"
             ;;
         e3t_zv300)
-            HOOK_BIN="$VENDOR_ODJI/s2_ap_hook.bin"
+            HOOK_BIN=""
+            if [ -f "$ODJI_DIR/n3_cp" ]; then
+                for p in "$VENDOR_ODJI/s2_ap_hook_cp.bin" "$ODJI_DIR/s2_ap_hook_cp.bin" "/data/local/tmp/s2_ap_hook_cp.bin"; do
+                    if [ -f "$p" ]; then HOOK_BIN="$p"; break; fi
+                done
+                if [ -n "$HOOK_BIN" ]; then
+                    log_msg "N3CP using CP-enabled AP hook: $HOOK_BIN"
+                else
+                    log_msg "N3CP warning: s2_ap_hook_cp.bin not found, falling back to s2_ap_hook.bin"
+                fi
+            fi
+            [ -n "$HOOK_BIN" ] || HOOK_BIN="$VENDOR_ODJI/s2_ap_hook.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="$ODJI_DIR/s2_ap_hook.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="/data/local/tmp/s2_ap_hook.bin"
             OMC_CHECK_ADDR="0x88c"
@@ -466,16 +477,159 @@ cmd_setup() {
             # its (([r4+4]/10) % 48) >> 4 phase changes, giving the ~507 ms dead phase. Turning
             # "beq 0x73029e34" at 0x73029db0 into "b 0x73029e54" always takes the keep-open path.
             # Written only if the exact stock word is present; RAM only, undone by a radio reset.
+            # A/B flags (bench only, all off by default; see n3-port-kit AB0..AB4, ABC, ABX): $ODJI_DIR/n3_ab_no_hold skips
+            # this search-hold, so the resefsew/AnalG3N patches below can be tested on their own.
+            if [ -f "$ODJI_DIR/n3_ab_no_hold" ]; then
+                log_msg "N3AB search-hold skipped (n3_ab_no_hold)"
+            else
+            # Opt-in A/B (touch $ODJI_DIR/n3_onx_mute): OpenN3Display's exact 2-word pair instead, 0x73029db0 ->
+            # 0x7320e040 (b 0x73029e34) together with 0x73029d94 -> 0x22022217 (movs r2,#2).
+            hold_word="0x7320e050"; hold_desc="b 0x73029e54"
+            [ -f "$ODJI_DIR/n3_onx_mute" ] && { hold_word="0x7320e040"; hold_desc="b 0x73029e34, OpenN3Display pair"; }
             pre_hold="$(lk_send_cmd "dw 0x73029db0 1" 200000)"
             if printf '%s' "$pre_hold" | grep -qi "7320d040"; then
-                lk_send_cmd "mw 0x73029db0 0x7320e050" 60000 >/dev/null
-                log_msg "N3 L1C2 search-hold applied (0x73029db0: beq -> b 0x73029e54)"
+                lk_send_cmd "mw 0x73029db0 $hold_word" 60000 >/dev/null
+                log_msg "N3 L1C2 search-hold applied (0x73029db0: beq -> $hold_desc)"
             else
                 log_msg "N3 L1C2 search-hold skipped: unexpected word at 0x73029db0 ($pre_hold)"
+            fi
+            fi
+            # Opt-in (touch $ODJI_DIR/n3_mutelock): OpenN3Display's second Mute-Lock word. Pins the L1C2 idle scan
+            # state at rx_state==2 so the 320/480 ms mute windows never open. Guarded by the stock word (09122217).
+            # Credit: nitinbngowda/OpenN3Display (GPL-3.0-or-later). Remove the flag file to go back to stock.
+            if [ -f "$ODJI_DIR/n3_mutelock" ] || [ -f "$ODJI_DIR/n3_onx_mute" ]; then
+                pre_mute="$(lk_send_cmd "dw 0x73029d94 1" 200000)"
+                if printf '%s' "$pre_mute" | grep -qi "09122217"; then
+                    lk_send_cmd "mw 0x73029d94 0x22022217" 60000 >/dev/null
+                    log_msg "N3 mute-lock applied (0x73029d94 -> 22022217)"
+                else
+                    log_msg "N3 mute-lock skipped: unexpected word at 0x73029d94 ($pre_mute)"
+                fi
+            fi
+            # A/B: two N3 0900 RAM patches from github.com/resefsew/AnalG3N (GPL-3, loader/assets/payload/n3/
+            # s2_rf_switch.sh n3_profile_one + Keep2). Untested by us; each written only if the exact stock word
+            # is there, then read back. RAM only, undone by a radio reset like everything else here.
+            #   n3_ab_profile1: L1C2 0x73029c64 7ba29906 -> 22019906 (ldrb r2,[r4,#14] -> movs r2,#1: profile 1)
+            #   n3_ab_keep2:    L1C  0x710383ec 2104d015 -> 2104d001 (beq +0x2a -> beq +2: skips movs r1,#4; strb)
+            n3_ab_patch() { # name addr stock new
+                ab_pre="$(lk_send_cmd "dw $2 1" 200000)"
+                if printf '%s' "$ab_pre" | grep -qi "$3"; then
+                    lk_send_cmd "mw $2 0x$4" 60000 >/dev/null
+                    ab_post="$(lk_send_cmd "dw $2 1" 200000)"
+                    if printf '%s' "$ab_post" | grep -qi "$4"; then
+                        log_msg "N3AB $1 applied ($2: $3 -> $4)"
+                    else
+                        log_msg "N3AB $1 write NOT verified at $2 ($ab_post)"
+                    fi
+                else
+                    log_msg "N3AB $1 skipped: unexpected word at $2 ($ab_pre)"
+                fi
+            }
+            [ -f "$ODJI_DIR/n3_ab_profile1" ] && n3_ab_patch profile1 0x73029c64 7ba29906 22019906
+            [ -f "$ODJI_DIR/n3_ab_keep2" ] && n3_ab_patch keep2 0x710383ec 2104d015 2104d001
+            log_msg "N3AB arm: no_hold=$([ -f "$ODJI_DIR/n3_ab_no_hold" ] && echo 1 || echo 0) profile1=$([ -f "$ODJI_DIR/n3_ab_profile1" ] && echo 1 || echo 0) keep2=$([ -f "$ODJI_DIR/n3_ab_keep2" ] && echo 1 || echo 0)"
+            # N3 0900 zero-seize stub (opt-in: $ODJI_DIR/n3_zero_seize). 48 bytes at 0x73068000 hook the final IPC send
+            # of the L1C2 decode request (bl at 0x73052e1e). The stub always forwards every message, so the stock
+            # search state machine keeps running and retunes stay instant, and while the AP hook streams (flag
+            # 0x7124fff0 = 1) it zeroes byte [r0+0x17] of message 0xc44b, which stops the stock 6 ms seizes.
+            # It also points the stock RXDFE DMA pointers [r0+0x1c..+0x28] at 0x73200000. Design and words from
+            # OpenN3Display (nitinbngowda, GPL-3.0-or-later). Applied only on the exact stock words, read back after.
+            # Replaces n3_seize_fix (the daemon recognises the stub word and then leaves the seize word alone).
+            if [ -f "$ODJI_DIR/n3_zero_seize" ]; then
+                zs_site="$(lk_send_cmd "dw 0x73068000 1" 250000)"
+                printf '%s' "$zs_site" | grep -qi "00000000" || zs_site="$(lk_send_cmd "dw 0x73068000 1" 250000)"
+                zs_hook="$(lk_send_cmd "dw 0x73052e1c 1" 250000)"
+                printf '%s' "$zs_hook" | grep -qi "f0084620" || zs_hook="$(lk_send_cmd "dw 0x73052e1c 1" 250000)"
+                if printf '%s' "$zs_site" | grep -qi "00000000" && printf '%s' "$zs_hook" | grep -qi "f0084620"; then
+                    lk_send_cmd "mw 0x7124fff0 0x00000000" 60000 >/dev/null
+                    n3_zs_off=0
+                    for w in c024f8df 1000f8dc 8982b159 434bf24c d106429a 75c22200 61c24a04 62426202 \
+                             f7f36282 bf00bde9 2004fff0 73200000; do
+                        lk_send_cmd "mw $(printf '0x%08x' $((0x73068000 + n3_zs_off))) 0x$w" 60000 >/dev/null
+                        n3_zs_off=$((n3_zs_off + 4))
+                    done
+                    lk_send_cmd "mw 0x73052e1c 0xf0154620" 60000 >/dev/null
+                    lk_send_cmd "mw 0x73052e20 0xb015f8ef" 60000 >/dev/null
+                    zs_rb="$(lk_send_cmd "dw 0x73052e1c 2" 250000 | tr '\r\n' '  ')"
+                    zs_rs="$(lk_send_cmd "dw 0x73068000 12" 250000 | tr '\r\n' '  ')"
+                    log_msg "N3ZS stub applied; hook readback: $zs_rb stub readback: $zs_rs"
+                else
+                    log_msg "N3ZS skipped: unexpected words (site=$zs_site hook=$zs_hook)"
+                fi
             fi
             # N3 0900 6 ms seize fix (0x73052e1c f0084620 -> f008e001) is NOT applied here: in place before the
             # first tune it parks the stock search and the tune never locks (status 0xe0000003). s2_sdr_daemon
             # applies it after a locked tune (seize_apply) when $ODJI_DIR/n3_seize_fix exists.
+            # Read-only LK diagnostics (dw only), when $ODJI_DIR/n3_diag_lk exists: words OpenN3Display
+            # patches on 0900 (CP idle 0x70003bc4/8, CP ITCM tail, 0x73068000 stub site, gain LUT
+            # 0x73002e34) and the SHARERAM our ring shares above 0x7330d000. Logged as "N3DIAG".
+            if [ -f "$ODJI_DIR/n3_diag_lk" ]; then
+                for a in "0x70003bc0 4" "0x7006c000 4" "0x7006e500 4" "0x7006fff0 4" "0x73068000 4" \
+                         "0x73002e34 17" "0x73052e1c 2" "0x73029d94 1" "0x7330d000 8" "0x733b0000 4"; do
+                    d="$(lk_send_cmd "dw $a" 250000 | tr '\r\n' '  ')"
+                    log_msg "N3DIAG dw $a: $d"
+                done
+            fi
+            # Opt-in N3 0900 624 MHz CP 15.36 MSPS DSP offload hook (touch $ODJI_DIR/n3_cp).
+            # Ported from OpenN3Display (nitinbngowda, GPL-3.0). Loads s2_cp_hook_n3.bin into volatile
+            # CP ITCM (0x7006e500..0x7006ffff) and redirects CP FreeRTOS Idle at 0x70003bc6 (wfi; b.n .-2)
+            # to b.w 0x0006e500 (0x70003bc4: bf30ff2b -> f06aff2b, 0x70003bc8: 0000e7fd -> 0000bc9b).
+            # Strictly guarded: BOTH original words must read back exact via dw before ANY write is issued.
+            if [ -f "$ODJI_DIR/n3_cp" ]; then
+                N3_CP_BIN="$VENDOR_ODJI/s2_cp_hook_n3.bin"
+                [ -f "$N3_CP_BIN" ] || N3_CP_BIN="$ODJI_DIR/s2_cp_hook_n3.bin"
+                [ -f "$N3_CP_BIN" ] || N3_CP_BIN="/data/local/tmp/s2_cp_hook_n3.bin"
+                if [ ! -f "$N3_CP_BIN" ]; then
+                    log_msg "N3CP skipped: s2_cp_hook_n3.bin not found"
+                else
+                    cp_sz="$(stat -c %s "$N3_CP_BIN" 2>/dev/null || echo 0)"
+                    if [ "$cp_sz" -lt 128 ] || [ "$cp_sz" -gt 6912 ]; then
+                        log_msg "N3CP skipped: invalid hook size ($cp_sz B, need 128..6912)"
+                    else
+                        cp_w1="$(lk_send_cmd "dw 0x70003bc4 1" 250000)"
+                        if ! printf '%s' "$cp_w1" | grep -qi "bf30ff2b"; then
+                            lk_sync_prompt >/dev/null 2>&1 || true
+                            cp_w1="$(lk_send_cmd "dw 0x70003bc4 1" 250000)"
+                        fi
+                        cp_w2="$(lk_send_cmd "dw 0x70003bc8 1" 250000)"
+                        if ! printf '%s' "$cp_w2" | grep -qi "0000e7fd"; then
+                            lk_sync_prompt >/dev/null 2>&1 || true
+                            cp_w2="$(lk_send_cmd "dw 0x70003bc8 1" 250000)"
+                        fi
+                        cp_w1_log="$(printf '%s' "$cp_w1" | tr '\r\n' '  ')"
+                        cp_w2_log="$(printf '%s' "$cp_w2" | tr '\r\n' '  ')"
+                        log_msg "N3CP pre-check: 0x70003bc4=[$cp_w1_log] 0x70003bc8=[$cp_w2_log]"
+                        if printf '%s' "$cp_w1" | grep -qi "bf30ff2b" && printf '%s' "$cp_w2" | grep -qi "0000e7fd"; then
+                            popup_set "SETUP" "83" "SETTING UP ANALOG RF..." "LOADING N3 624 MHZ CP DSP HOOK"
+                            cp_copy_sz=$(( (cp_sz + 31) & ~31 ))
+                            cp_copy_hex="$(printf '0x%x' "$cp_copy_sz")"
+                            log_msg "N3CP fbdownload $N3_CP_BIN (${cp_sz}B -> $cp_copy_hex)"
+                            cp_dl="$(DIE_PROBE_ALLOW_SEND=1 "$DIE_PROBE" "$lk_node" fbdownload "$N3_CP_BIN" 2>&1)"
+                            case "$cp_dl" in
+                                *OKAY*)
+                                    lk_sync_prompt >/dev/null 2>&1 || true
+                                    log_msg "N3CP mc 0x61128000 -> 0x7006e500 ($cp_copy_hex)"
+                                    lk_send_cmd "mc 0x61128000 0x7006e500 $cp_copy_hex" 250000 >/dev/null
+                                    log_msg "N3CP zero control block 0x611ff000 / 0x611ff050 / 0x611ff054"
+                                    lk_send_cmd "mw 0x611ff000 0x00000000" 60000 >/dev/null
+                                    lk_send_cmd "mw 0x611ff050 0x00000000" 60000 >/dev/null
+                                    lk_send_cmd "mw 0x611ff054 0x00000000" 60000 >/dev/null
+                                    log_msg "N3CP patch idle 0x70003bc4<-0xf06aff2b 0x70003bc8<-0x0000bc9b"
+                                    lk_send_cmd "mw 0x70003bc4 0xf06aff2b" 150000 >/dev/null
+                                    lk_send_cmd "mw 0x70003bc8 0x0000bc9b" 150000 >/dev/null
+                                    cp_rb="$(lk_send_cmd "dw 0x70003bc4 2" 200000 | tr '\r\n' '  ')"
+                                    log_msg "N3CP staged OK (${cp_sz}B -> 0x7006e500); idle readback: $cp_rb"
+                                    ;;
+                                *)
+                                    log_msg "N3CP warning: fbdownload failed ($cp_dl), no CP writes performed, using AP fallback"
+                                    ;;
+                            esac
+                        else
+                            log_msg "N3CP skipped: original idle words mismatch (expected bf30ff2b / 0000e7fd), no writes performed"
+                        fi
+                    fi
+                fi
+            fi
         fi
         log_msg "L1C Band 4 expanded to 5470.5-5969.5 MHz"
     else

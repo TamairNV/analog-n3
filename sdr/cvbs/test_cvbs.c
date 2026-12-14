@@ -101,7 +101,8 @@ static float level(const gen_t *g, double t)
         int x = (int)((ul - S->act_us0) / S->act_us * 640.0);
         float yy, uu, vv;
         picture(g, 2 * row + par, x, (int)(frame * 2 + f2), &yy, &uu, &vv);
-        lvl += yy + a * (uu * sin(ph) + sw * vv * cos(ph));
+        const double setup = pal ? 0.0 : 0.075;                   /* NTSC black at 7.5 IRE (setup), as cameras send */
+        lvl += setup + (1.0 - setup) * (yy + a * (uu * sin(ph) + sw * vv * cos(ph)));
     }
     return (float)(lvl * (1.0 - low) + low * tip);
 }

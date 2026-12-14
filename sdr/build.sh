@@ -44,6 +44,29 @@ if [ "$cp_sz" -gt 6912 ]; then
 fi
 arm-none-eabi-nm s2_cp_hook_g3.elf | grep -E "cp_hook_idle|__cp_bss" | tee /dev/stderr | grep -q "^0006e500 T cp_hook_idle"
 
+# Opt-in N3 (01.00.0900) CP-offload variants (OpenN3Display GPL-3.0):
+# - s2_ap_hook_cp.bin: N3 AP hook with -DENABLE_CP_OFFLOAD
+# - s2_cp_hook_n3.bin: N3 CP hook (MPU R10+R11 SHARERAM cache) for CP ITCM 0x7006e500
+arm-none-eabi-gcc $CFLAGS -DENABLE_CP_OFFLOAD -T s2_ap_hook.ld s2_ap_hook.c -o s2_ap_hook_cp.elf
+arm-none-eabi-objcopy -O binary s2_ap_hook_cp.elf s2_ap_hook_cp.bin
+ap_cp_sz="$(fsize s2_ap_hook_cp.bin)"
+echo "Built s2_ap_hook_cp.bin (${ap_cp_sz} bytes)"
+if [ "$ap_cp_sz" -gt 24576 ]; then
+    echo "ERROR: s2_ap_hook_cp.bin (${ap_cp_sz}B) exceeds 24576 B AP ITCM hole (0x51000..0x56fff)!" >&2
+    exit 1
+fi
+arm-none-eabi-nm s2_ap_hook_cp.elf | grep -E "odji_omc_hook|odji_sdr_task|__bss"
+
+arm-none-eabi-gcc $CFLAGS -fno-stack-protector -T s2_cp_hook.ld s2_cp_hook_n3.c -o s2_cp_hook_n3.elf
+arm-none-eabi-objcopy -O binary s2_cp_hook_n3.elf s2_cp_hook_n3.bin
+cp_n3_sz="$(fsize s2_cp_hook_n3.bin)"
+echo "Built s2_cp_hook_n3.bin (${cp_n3_sz} bytes)"
+if [ "$cp_n3_sz" -gt 6912 ]; then
+    echo "ERROR: s2_cp_hook_n3.bin (${cp_n3_sz}B) exceeds 6912 B CP ITCM hole (0x6e500..0x6ffff)!" >&2
+    exit 1
+fi
+arm-none-eabi-nm s2_cp_hook_n3.elf | grep -E "cp_hook_idle|__cp_bss" | tee /dev/stderr | grep -q "^0006e500 T cp_hook_idle"
+
 # Cross-compile freestanding static aarch64 USB 3.0 client & SDR daemon for N3/G3 E3T Linux
 if [ -n "$AARCH64_CC" ]; then
     AARCH64_FLAGS="-mcpu=cortex-a53 -O2 -Wall -Wextra -fno-stack-protector -nostdlib -nostdinc -fno-builtin -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096"

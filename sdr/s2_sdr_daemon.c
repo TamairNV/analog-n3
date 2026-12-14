@@ -160,6 +160,10 @@ struct linux_dirent64 {
 #define CMD_SET_RX_GAIN      16u
 #define CP_CTRL_ADDR         0x611ff000u  /* Sparrow2 AP<->CP control block (s2_cp_offload.h) */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
+#define SEIZE_ADDR           0x73052e1cu  /* N3 0900 L1C2 DSP decode-request send site */
+#define SEIZE_STOCK          0xf0084620u
+#define SEIZE_PATCH          0xf008e001u
+#define SEIZE_STUB           0xf0154620u  /* zero-seize stub hook word (s2_rf_switch.sh, OpenN3Display) */
 
 struct __attribute__((packed)) odji_req {
     u32 magic, cmd, a0, a1, a2, a3;
@@ -477,7 +481,9 @@ static int spec_consume(int fd, u32 tmo);
 static void spec_discard(int fd);
 static void spec_reap_out(int fd);
 
-static volatile u32 g_cp_ready = 0u;  /* 1 = Sparrow2 CP 624 MHz DSP offload active (15.36 MSPS!) */
+static volatile u32 g_cp_ready = 0u;  /* 1 = Sparrow2 CP 624 MHz hook booted & ready (CP_READY_MAGIC) */
+static volatile u32 g_cp_want  = 0u;  /* N3 opt-in (set-cp 0|1, default 0): request flag 64 on stream */
+static volatile u32 g_bb_cp    = 0u;  /* active CP offload state for the epoch currently in g_bb_ring */
 
 static void close_sparrow2_bulk10(int fd)
 {
@@ -490,6 +496,7 @@ static void close_sparrow2_bulk10(int fd)
     g_spec_pending  = 0;
     g_spec_urb_live = 0; /* closing the fd kills any in-flight URB */
     __atomic_store_n(&g_cp_ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_bb_cp, 0u, __ATOMIC_RELEASE);
     if (fd < 0) return;
     u32 iface = IFACE_BULK10;
     sys_ioctl(fd, USBDEVFS_RELEASEINTERFACE, &iface);
@@ -1618,7 +1625,15 @@ static volatile s32 g_rf_gain_idx  = 12; /* 0..13 (12 = stock 0 dB: r21=0x7c, r2
 static u32          g_agc_hi_streak  = 0u;
 static u32          g_agc_low_streak = 0u;
 static int g_seize_on = 0;   /* N3 seize fix word is live on the radio (see seize_apply) */
-static int g_n3_0900  = 0;   /* seize word seen (stock or patched): N3 0900 L1C2, no AUTO gain steps */
+static int g_seize_stub = 0; /* N3 zero-seize stub is live (s2_rf_switch.sh, n3_zero_seize): nothing to patch, retunes stay instant */
+static volatile int g_n3_0900 = 0; /* seize word seen (stock or patched): N3 0900 L1C2, no AUTO gain steps */
+static inline u32 cp_offload_active(void)
+{
+    if (!__atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE)) return 0u;
+    if (__atomic_load_n(&g_n3_0900, __ATOMIC_ACQUIRE))
+        return __atomic_load_n(&g_cp_want, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    return 1u;
+}
 static volatile u32 g_inline_gain    = 1u;  /* see request_rf_gain_idx */
 static s32          g_gain_pending   = -1;  /* inline gain step for the next stream request */
 
@@ -2008,20 +2023,30 @@ static int probe_hook_live(int *fdp)
     }
     if (s2_cmd(*fdp, CMD_PING, 0, 0, 0, 0, &rsp, pinfo, sizeof(pinfo), 1000) == 0) {
         g_rf_hooked = 1;
+        u32 szw = 0u;
+        if (s2_cmd(*fdp, CMD_R32, SEIZE_ADDR, 1u, 0, 0, &rsp, &szw, 4u, 500) == 0 &&
+            rsp.len >= 4u && (szw == SEIZE_STOCK || szw == SEIZE_PATCH || szw == SEIZE_STUB)) {
+            __atomic_store_n(&g_n3_0900, 1, __ATOMIC_RELEASE);
+        }
         u32 cp_rdy = 0u;
         if (s2_cmd(*fdp, CMD_R32, CP_CTRL_ADDR, 1u, 0, 0, &rsp, &cp_rdy, 4u, 500) == 0 &&
             rsp.len >= 4u && cp_rdy == CP_READY_MAGIC) {
             __atomic_store_n(&g_cp_ready, 1u, __ATOMIC_RELEASE);
-            out_str("s2_sdr_daemon: Sparrow2 CP 624MHz DSP offload ACTIVE (15.36 MSPS 360-MRC + IF filter)\n");
+            if (__atomic_load_n(&g_n3_0900, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_cp_want, __ATOMIC_ACQUIRE))
+                out_str("s2_sdr_daemon: Sparrow2 CP 624MHz DSP hook READY (opt-in on N3: send 'set-cp 1' to enable)\n");
+            else
+                out_str("s2_sdr_daemon: Sparrow2 CP 624MHz DSP offload ACTIVE (15.36 MSPS 360-MRC + IF filter)\n");
         } else {
             __atomic_store_n(&g_cp_ready, 0u, __ATOMIC_RELEASE);
         }
+        __atomic_store_n(&g_bb_cp, cp_offload_active(), __ATOMIC_RELEASE);
         return 1;
     }
     close_sparrow2_bulk10(*fdp);
     *fdp = -1;
     g_rf_hooked = 0;
     __atomic_store_n(&g_cp_ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_bb_cp, 0u, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -2032,7 +2057,7 @@ static int ensure_analog_rf(int *fdp)
     sys_unlink(PATH_ANALOG_ON);
     out_str("s2_sdr_daemon: running on-device volatile Analog RF setup...\n");
     int rc = run_rf_switch("setup");
-    g_seize_on = 0; /* fresh radio images: the seize word is stock again */
+    g_seize_on = 0; g_seize_stub = 0; /* fresh radio images: the seize word is stock again */
     if (rc != 0) {
         err_str("s2_sdr_daemon: volatile Analog RF setup failed\n");
         g_rf_hooked = 0;
@@ -2058,7 +2083,7 @@ static void revert_to_stock_digital(int *fdp)
     out_str("s2_sdr_daemon: reverting Sparrow2 to stock DJI O4 digital RF...\n");
     run_rf_switch("revert");
     g_rf_hooked = 0;
-    g_seize_on = 0;
+    g_seize_on = 0; g_seize_stub = 0;
 }
 
 static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
@@ -2357,13 +2382,13 @@ static volatile u32 g_gapfill = 1u;
 /* Circle-fit DC for the CP offload (ported from djAI; analog.cmd: set-dcfit 0|1): the hook fits the
  * receiver's stepping DC offset per <= 512 samples instead of the CP's slow mean tracker. */
 #define FM_FLAG_DC_FIT 16384u
-static volatile u32 g_dcfit = 1u;
+static volatile u32 g_dcfit = 1u;  /* N3: on (640/640 clean strips measured with it on, 2026-12-14); OpenN3Display runs it off with their CP path */
 /* 20 MHz analog RX (N3 port of djAI's bw=5 + lag-2 FM path): the hook reads a 30.72 MSPS ring and emits
  * 15.36 MSPS FM-S8. Off by default until tested on the N3. set-rxbw 10|20 resets the radio and sets it up
  * again, because the N3 L1C takes a new bandwidth only at a tune. */
 #define FM_FLAG_WIDE20  32768u
 #define FM_FLAG_RING_LK 65536u   /* RXDFE ring in AP LK-SRAM 0x61100000 (512 KiB, 1 antenna) */
-static volatile int g_rx_bw20 = 0;      /* wish: 1 = 20 MHz */
+static volatile int g_rx_bw20 = 0;      /* wish: 1 = 20 MHz. Live switch works (-52 dB, 640/640), but as the boot default the decoder ran at the wrong rate (diagonal sync bars, 2026-12-14): keep 10 MHz until fixed */
 static volatile int g_ring_lk = 1;      /* 1 = LK-SRAM ring (set-ringlk 0|1); default since 2026-12-12 */
 static int g_bw_applied = 4;            /* bandwidth code of the last setup (4 = 10 MHz, 5 = 20 MHz) */
 static u32 g_bw20_base = 0u;            /* asel base of the RXDFE pair that ticks at bw=5: 0 = 2/3, 2 = 0/1 */
@@ -2588,9 +2613,7 @@ static void bb_resume_worker(void)
  * writing the stock word back does not revive it, so any retune first needs a radio reset (seize_reload).
  * Opt-in: ODJI_DIR/n3_seize_fix. The live word also identifies N3 0900, which disables AUTO gain steps
  * (CH1 r25 has no effect on N3 and every step costs holes and resyncs). */
-#define SEIZE_ADDR  0x73052e1cu
-#define SEIZE_STOCK 0xf0084620u
-#define SEIZE_PATCH 0xf008e001u
+/* SEIZE_ADDR / SEIZE_STOCK / SEIZE_PATCH / SEIZE_STUB defined near CP_CTRL_ADDR above. */
 
 /**
  * Applies the seize fix after a locked tune, if the opt-in file exists.
@@ -2602,9 +2625,14 @@ static void seize_apply(int fd, u32 cur, u32 nf)
 {
     struct odji_rsp rsp;
     u32 w = 0u, rb = 0u;
-    if (fd < 0 || g_seize_on) return;
+    if (fd < 0 || g_seize_on || g_seize_stub) return;
     if (s2_cmd(fd, CMD_R32, SEIZE_ADDR, 1u, 0, 0, &rsp, &w, 4u, 1000) != 0 || rsp.len < 4u) return;
-    if (w == SEIZE_STOCK || w == SEIZE_PATCH) g_n3_0900 = 1;
+    if (w == SEIZE_STOCK || w == SEIZE_PATCH || w == SEIZE_STUB) g_n3_0900 = 1;
+    if (w == SEIZE_STUB) {
+        if (!g_seize_stub) out_str("[seize] N3 zero-seize stub active (retunes stay instant)\n");
+        g_seize_stub = 1;
+        return;
+    }
     if (w == SEIZE_PATCH) { g_seize_on = 1; return; }
     if (w != SEIZE_STOCK || cur != nf) return;
     s64 ffd = sys_open(ODJI_DIR "/n3_seize_fix", O_RDONLY, 0);
@@ -2649,7 +2677,8 @@ static u64 g_hyb_us = 0ULL;   /* last switch to single: stay at least 1.5 s */
 #define HYB_DUAL_IDX   6
 #define HYB_SINGLE_N   12u
 
-static int g_ch0_inline = 1;           /* AGC steps ride on the next stream command (hook_n3_ch0agc) */
+static int g_tpl_n = -1;               /* stock CH0 gain templates found this setup, -1 = not scanned (n3_tpl_scan) */
+static int g_ch0_inline = 1;          /* AGC steps ride on the next stream command (hook_n3_ch0agc) */
 static s32 g_ch0_page = -1;            /* CH0 r7c as found at the last gain apply */
 static u32 g_ch0_pending = 0u;         /* inline CH0 gain word for the next CMD_IQ_FIELD_FM, 0 = none */
 static int g_ch0_agc = 1;
@@ -2718,12 +2747,52 @@ static void n3_ch0_set_idx(int fd, int i)
     g_ch0_idx = i;
 }
 
-/** Steps of ~2 dB between pk and the AGC's aim (the middle of pk_lo..pk_hi), 0 if within 2 dB. */
-static int n3_ch0_steps(u32 pk)
+/* Learned gain-step size. The CH0 table is not uniform: around idx 4..8 one step is ~5-6 dB, elsewhere ~1.5 dB, so
+ * a fixed 2 dB/step model overshoots (peak 600 -> 130) and the AGC then climbs back: a limit cycle heard/seen as
+ * gain pumping. g_ch0_db10[j] = dB*10 the peak falls going from idx j to j+1 (gain down). It starts at 2 dB and is
+ * refined from the peak before/after each real step. */
+#define CH0_DB10_INIT 20
+static s16 g_ch0_db10[CH0_AGC_MAX_IDX + 2];
+static int g_ch0_db10_ready;
+static u32 g_ch0_m_pk;                          /* peak before the last step (0 = nothing to learn) */
+static int g_ch0_m_from, g_ch0_m_to;
+/* Overload memory: the lowest idx (highest gain) that just overloaded. The table has a ~10 dB step (idx 5->6) wider than
+ * the pk_lo..pk_hi window, so without this the AGC bounces hot/quiet forever. Never raise gain back to it for 60 s unless
+ * the peak collapses (signal really dropped). */
+static int g_ch0_hot = -1;
+static u64 g_ch0_hot_us;
+#define CH0_HOT_HOLD_US 60000000ULL
+
+static void n3_ch0_db10_init(void)
 {
-    const u32 aim = (g_ch0_agc_pk_hi + g_ch0_agc_pk_lo) / 2u;
-    const s32 db = approx_20log10(aim) - approx_20log10(pk ? pk : 1u);
-    return (int)(db / 2);
+    if (g_ch0_db10_ready) return;
+    for (int j = 0; j < CH0_AGC_MAX_IDX + 2; j++) g_ch0_db10[j] = CH0_DB10_INIT;
+    g_ch0_db10_ready = 1;
+}
+
+/** Learn the real step size from the first settled peak after a step. */
+static void n3_ch0_learn(u32 pk)
+{
+    if (!g_ch0_m_pk) return;
+    const u32 prev = g_ch0_m_pk;
+    g_ch0_m_pk = 0u;
+    const int lo = g_ch0_m_from < g_ch0_m_to ? g_ch0_m_from : g_ch0_m_to;
+    const int hi = g_ch0_m_from < g_ch0_m_to ? g_ch0_m_to : g_ch0_m_from;
+    const int n = hi - lo;
+    if (n <= 0 || hi > CH0_AGC_MAX_IDX + 1 || pk < 20u || prev < 20u) return;  /* nothing usable measured */
+    const s32 db10 = (approx_20log10(prev) - approx_20log10(pk)) * 10;
+    const s32 tot = (g_ch0_m_from < g_ch0_m_to) ? db10 : -db10;               /* dB*10 the step range really moved */
+    if (tot < 5 * n || tot > 80 * n) return;                                  /* outlier (fade/clip): ignore */
+    s32 old = 0;
+    for (int j = lo; j < hi; j++) old += g_ch0_db10[j];
+    if (old < 1) old = 1;
+    /* keep the learned shape, scale it so the range sums to what was measured (half-way, to smooth noise) */
+    for (int j = lo; j < hi; j++) {
+        s32 want = (g_ch0_db10[j] * tot) / old;
+        if (want < 5) want = 5;
+        if (want > 80) want = 80;
+        g_ch0_db10[j] = (s16)((g_ch0_db10[j] + want + 1) / 2);
+    }
 }
 
 /** CH0 AGC, once per stream epoch with the epoch's I/Q peak. In flight the peak swings ~40 dB in a fraction of
@@ -2735,15 +2804,56 @@ static void n3_ch0_agc(int fd, u32 pk)
     if (!g_ch0_agc || g_ch0_idx < 0 || g_ch0_top < 0 || g_ch0_retry != 0u) return;
     if (g_ch0_pending) return;                  /* step not sent yet */
     if (g_ch0_hold) { g_ch0_hold--; return; }   /* the last step lands one epoch later: skip its stale peaks */
+    n3_ch0_db10_init();
+    n3_ch0_learn(pk);
+    /* One 256-sample snapshot per epoch is a noisy level reading (in flight 2026-12-14: 15, 520, 20, 864 at the
+     * same gain, so the AGC swung across 15 indices). Decide on agreeing readings only: too hot = the last 2
+     * both hot (acting on the smaller), too quiet = none of the last 4 reached pk_lo (acting on their max). */
+    {
+        static u32 h[4]; static u32 hn;
+        static int h_idx = -1;
+        if (h_idx != g_ch0_idx) { h_idx = g_ch0_idx; hn = 0u; }
+        h[hn & 3u] = pk; hn++;
+        const u32 a = h[(hn - 1u) & 3u], b = (hn >= 2u) ? h[(hn - 2u) & 3u] : 0u;
+        u32 mx = 0u;
+        for (u32 i = 0; i < 4u && i < hn; i++) if (h[i] > mx) mx = h[i];
+        if (hn >= 2u && a >= g_ch0_agc_pk_hi && b >= g_ch0_agc_pk_hi) pk = a < b ? a : b;
+        else if (hn >= 4u && mx < g_ch0_agc_pk_lo) pk = mx;
+        else { g_ch0_lo = 0u; return; }
+        g_ch0_lo = 1u;   /* the quiet branch below then acts at once: the 4-reading window already agreed */
+    }
+    const s32 aim_db10 = approx_20log10((g_ch0_agc_pk_hi + g_ch0_agc_pk_lo) / 2u) * 10;
+    const s32 pk_db10  = approx_20log10(pk ? pk : 1u) * 10;
     int ni = g_ch0_idx;
     if (pk >= g_ch0_agc_pk_hi) {
-        int n = -n3_ch0_steps(pk);
+        /* too hot: lower the gain by whole steps until the learned dB covers the gap to the aim */
+        s32 need = pk_db10 - aim_db10, acc = 0;
+        int n = 0;
+        while (ni + n < CH0_AGC_MAX_IDX && acc < need) {
+            if (n >= 1 && acc + g_ch0_db10[ni + n] / 2 > need) break;   /* the next step would overshoot the aim */
+            acc += g_ch0_db10[ni + n]; n++;
+        }
         ni += (n < 1) ? 1 : n;
+        g_ch0_hot = g_ch0_idx; g_ch0_hot_us = now_us();
         g_ch0_lo = 0u;
     } else if (pk < g_ch0_agc_pk_lo) {
         if (++g_ch0_lo >= 2u) {
-            int n = n3_ch0_steps(pk);
-            ni -= (n < 1) ? 1 : n;
+            /* too quiet: raise by the steps that land nearest the aim, and never into the overload band */
+            s32 need = aim_db10 - pk_db10, acc = 0;
+            const s32 hi_db10 = approx_20log10(g_ch0_agc_pk_hi) * 10 - 10;
+            int n = 0;
+            int floor_idx = g_ch0_top;
+            if (g_ch0_hot >= 0) {
+                if (pk < g_ch0_agc_pk_lo / 4u || now_us() - g_ch0_hot_us > CH0_HOT_HOLD_US) g_ch0_hot = -1;
+                else if (g_ch0_hot + 1 > floor_idx) floor_idx = g_ch0_hot + 1;   /* land one step below the idx that overloaded */
+            }
+            while (ni - n > floor_idx) {
+                const s32 d = g_ch0_db10[ni - n - 1];
+                if (acc + d / 2 > need) break;                   /* the next step would overshoot the aim */
+                if (pk_db10 + acc + d > hi_db10) break;          /* ... or reach the overload band */
+                acc += d; n++;
+            }
+            ni -= n;                                              /* n = 0: a single step would overshoot, hold */
             g_ch0_lo = 0u;
         }
     } else {
@@ -2754,6 +2864,7 @@ static void n3_ch0_agc(int fd, u32 pk)
     if (ni == g_ch0_idx) return;
     const u64 t0 = now_us();
     const int from = g_ch0_idx;
+    g_ch0_m_pk = pk; g_ch0_m_from = from; g_ch0_m_to = ni;
     if (g_ch0_inline && g_ch0_page >= 0) {     /* applied by the hook at the next epoch start: no USB stall */
         g_ch0_pending = 0x20000000u | ((u32)g_ch0_page << 16) | ((u32)N3_CH0_TAB[ni] << 8) | N3_CH0_TAB[ni + 1];
         g_ch0_idx = ni;
@@ -2776,6 +2887,8 @@ static void n3_ch0_gain_apply(int fd)
 {
     g_ch0_retry = 0u;
     g_ch0_idx = -1;
+    g_ch0_m_pk = 0u;
+    g_tpl_n = -1;   /* a tune may follow a fresh setup: find the stock gain templates again */
     if (fd < 0 || !g_n3_0900 || g_ch0_gain == 0u) return;
     const s32 pg = n3_ch0_page0(fd);
     g_ch0_page = pg;
@@ -2801,11 +2914,106 @@ static void n3_ch0_gain_apply(int fd)
     n3_ch0_page_restore(fd, pg);
     g_ch0_top = n3_ch0_tab_idx(g_ch0_gain >> 8);
     g_ch0_idx = (a >= 0 && (u32)a == (g_ch0_gain >> 8)) ? g_ch0_top : -1;
+    /* Hand the same gain to the hook inline (next stream command, no extra USB): the hook keeps the stock
+     * L1C CH0 gain templates at this value from then on (n3_tpl_patch in s2_ap_hook.c). */
+    if (g_ch0_idx >= 0 && g_ch0_inline)
+        g_ch0_pending = 0x20000000u | ((u32)(pg > 0 ? pg : 0) << 16) | (g_ch0_gain & 0xffffu);
     g_ch0_hi = g_ch0_lo = 0u;
     p = buf_str(p, " -> r25/r2d ");
     p = buf_hex16(p, (u32)(a < 0 ? 0xffff : a)); p = buf_str(p, "/");
     p = buf_hex16(p, (u32)(c < 0 ? 0xffff : c)); p = buf_str(p, "\n"); *p = 0;
     out_str(b);
+}
+
+/** The stock L1C search rewrites CH0 r25/r2d with its own gain (0x26/0x25, ~25 dB less) whenever it reopens a receive
+ *  window, long after our tune-time write: the signal then sits 25-30 dB low until the next tune (seen 2026-12-14, the
+ *  "signal gets worse and worse"; a plain re-write of the same value brought it straight back). So read r25 back about
+ *  every 700 ms and put the AGC's index back when it differs. */
+/* Where the stock gain comes from (found 2026-12-14 by dumping L1C DTCM): L1C replays pre-built CH0 SPI sequences
+ * from DTCM 0x71266000..0x71273fff, and three of them carry "0780 7c00 2526 2d47 0780 7c00 2001 217d" (page 0,
+ * r25=0x26, r2d=0x47; at 0x71266d84, 0x712674cc and 0x71272310 on 0900), with the matching current-gain shadow at
+ * 0x71273e20/24. OpenN3Display patches the G3 template layout (0x2515/0x2516), which does not occur on the N3.
+ * Rewriting the r25/r2d words of these templates (and the shadow) makes the stock replays write OUR gain.
+ * Found by pattern after each tune, originals kept, never written unless the pattern is still there. */
+#define N3_TPL_LO 0x71266000u
+#define N3_TPL_HI 0x71274000u
+#define N3_TPL_MAX 8
+#define N3_SHADOW_R25 0x71273e20u
+static u32 g_tpl_addr[N3_TPL_MAX];
+static u32 g_tpl_val = 0u;        /* r25<<8|r2d last written to the templates, 0 = stock */
+static u32 g_tpl_buf[(N3_TPL_HI - N3_TPL_LO) / 4u];
+
+static void n3_tpl_scan(int fd)
+{
+    struct odji_rsp rsp;
+    g_tpl_n = 0; g_tpl_val = 0u;
+    for (u32 off = 0u; off < N3_TPL_HI - N3_TPL_LO; off += 2048u)
+        if (s2_cmd(fd, CMD_R32, N3_TPL_LO + off, 512u, 0, 0, &rsp, (u8 *)g_tpl_buf + off, 2048u, 2000) != 0 ||
+            rsp.len != 2048u) { g_tpl_n = -1; out_str("[ch0tpl] DTCM read failed\n"); return; }
+    const u32 nw = (N3_TPL_HI - N3_TPL_LO) / 4u;
+    for (u32 i = 2u; i + 6u < nw && g_tpl_n < N3_TPL_MAX; i++) {
+        const u32 *w = &g_tpl_buf[i];
+        if ((w[0] >> 8) == 0x25u && (w[1] >> 8) == 0x2du && w[-2] == 0x780u && w[-1] == 0x7c00u &&
+            w[2] == 0x780u && w[3] == 0x7c00u && w[4] == 0x2001u && w[5] == 0x217du)
+            g_tpl_addr[g_tpl_n++] = N3_TPL_LO + 4u * i;
+    }
+    char b[96], *p = b;
+    p = buf_str(p, "[ch0tpl] ");
+    p = buf_u64(p, (u64)g_tpl_n);
+    p = buf_str(p, " stock CH0 gain templates");
+    if (g_tpl_n > 0) {
+        const u32 v = g_tpl_buf[(g_tpl_addr[0] - N3_TPL_LO) / 4u];
+        p = buf_str(p, " (r25 "); p = buf_hex16(p, v & 0xffu); p = buf_str(p, ")");
+    }
+    p = buf_str(p, "\n"); *p = 0;
+    out_str(b);
+}
+
+/** Puts r25/r2d into every stock template (and the shadow) unless already there. */
+static void n3_tpl_set(int fd, u32 r25, u32 r2d)
+{
+    struct odji_rsp rsp;
+    u32 rb = 0u;
+    const u32 v = ((r25 & 0xffu) << 8) | (r2d & 0xffu);
+    if (g_tpl_n <= 0 || v == g_tpl_val) return;
+    for (int k = 0; k < g_tpl_n; k++) {
+        s2_cmd(fd, CMD_W32, g_tpl_addr[k], 0x2500u | (r25 & 0xffu), 0, 0, &rsp, &rb, 4u, 2000);
+        s2_cmd(fd, CMD_W32, g_tpl_addr[k] + 4u, 0x2d00u | (r2d & 0xffu), 0, 0, &rsp, &rb, 4u, 2000);
+    }
+    s2_cmd(fd, CMD_W32, N3_SHADOW_R25, r25 & 0xffu, 0, 0, &rsp, &rb, 4u, 2000);
+    s2_cmd(fd, CMD_W32, N3_SHADOW_R25 + 4u, r2d & 0xffu, 0, 0, &rsp, &rb, 4u, 2000);
+    g_tpl_val = v;
+}
+
+static u64 g_ch0_guard_us;
+static u32 g_ch0_guard_fix;
+static int g_ch0_guard_on = 0;   /* host-side template/readback guard (USB, stalls the stream); "set-ch0guard 1" */
+static void n3_ch0_gain_guard(int fd)
+{
+    if (!g_ch0_agc || g_ch0_idx < 0 || g_ch0_top < 0 || g_ch0_retry != 0u || g_ch0_pending) return;
+    const u64 t = now_us();
+    /* Every USB command here stalls the stream: the 700 ms SPI readback alone caused ~0.6/s "[desync] decoder
+     * wanted samples ~740 ms ahead" re-acquires (2026-12-14; 0 with it off). With the stock templates rewritten the
+     * revert has no source, so only push template changes (no USB unless the AGC index moved) and keep the SPI
+     * readback as a slow fallback for when no template was found. */
+    if (!g_ch0_guard_on) return;   /* default off: the hook patches the stock templates (n3_tpl_patch) */
+    if (g_tpl_n < 0) n3_tpl_scan(fd);
+    if (g_tpl_n > 0) { n3_tpl_set(fd, N3_CH0_TAB[g_ch0_idx], N3_CH0_TAB[g_ch0_idx + 1]); return; }
+    if (t - g_ch0_guard_us < 5000000ULL) return;
+    g_ch0_guard_us = t;
+    const s32 pg = n3_ch0_page0(fd);
+    const s32 cur = n3_ch0_spi_read(fd, 0x25u);
+    n3_ch0_page_restore(fd, pg);
+    if (cur > 0 && (u32)cur != N3_CH0_TAB[g_ch0_idx]) {
+        n3_ch0_set_idx(fd, g_ch0_idx);
+        g_ch0_hold = 1u;
+        g_ch0_guard_fix++;
+        char b[96], *p = b;
+        p = buf_str(p, "[ch0guard] gain had reverted to r25 "); p = buf_hex16(p, (u32)cur);
+        p = buf_str(p, ", rewritten (idx "); p = buf_u64(p, (u64)g_ch0_idx); p = buf_str(p, ", #"); p = buf_u64(p, g_ch0_guard_fix);
+        p = buf_str(p, ")\n"); *p = 0;
+        out_str(b);
+    }
 }
 
 /** From the analog stream loop: one quiet CH0 retry every CH0_RETRY_US while one is pending. */
@@ -2844,7 +3052,7 @@ static void seize_reload(int *fdp)
     }
     run_rf_switch("revert");
     g_rf_hooked = 0;
-    g_seize_on = 0;
+    g_seize_on = 0; g_seize_stub = 0;
 }
 
 /* Stream exact `total` bytes directly from USB 3.0 Bulk IN into g_bb_ring as EVERY 2048 B
@@ -3201,8 +3409,11 @@ static int cpu_has_fp16(void)
 
 static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
 {
-    u32 cp_on   = __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
-    u32 want_fs = (vmode == 1u) ? 7680000u : ((cp_on || wide20_active()) ? 15360000u : 10240000u);
+    u32 cp_on   = __atomic_load_n(&g_bb_cp, __ATOMIC_ACQUIRE);
+    /* N3: at bw=5 the ring still runs at 15.36 MSPS (the G3's is 30.72), so the hook's lag-2 path (flag 32768)
+     * gave 7.68 MSPS that the decoder read as 15.36: diagonal sync bars (bbdump 2026-12-14 decodes clean at 7.68).
+     * 20 MHz on the N3 = the wider RF filter through the usual 3:2 10.24 MSPS path. */
+    u32 want_fs = (vmode == 1u) ? 7680000u : (cp_on ? 15360000u : 10240000u);
     int deint   = __atomic_load_n(&g_deinterlace, __ATOMIC_RELAXED);
     cvbs_cfg_t c;
     c.fs         = want_fs;
@@ -3531,7 +3742,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " txw="); pp = buf_u64(pp, (u64)((txd >> 6) & 7u));
                 pp = buf_str(pp, " m7lag_us="); pp = buf_u64(pp, (u64)(txd & 63u) * 250u);
                 pp = buf_str(pp, " pf="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED));
-                pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_cp_ready, __ATOMIC_RELAXED));
+                pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_cp, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
                 *pp++ = '\n';
                 sys_write(1, pb, (size_t)(pp - pb));
@@ -3855,7 +4066,7 @@ int c_main(int argc, char **argv)
     u32 cur_freq = 5806u;
     u32 cur_band = 4u;
     u32 cur_ch   = 5u;
-    u32 cur_ant  = 6u;  /* N3: hybrid (DUAL when weak, best single when strong) */
+    u32 cur_ant  = 0u;  /* N3: AUTO best single chain; MRC/DUAL tore the picture (ANT2 alone 2 errors/40 s vs DUAL 45) */
     u32 last_tuned_nf = 0u;
     s32 cur_dbm  = -105;
     u32 frames   = 0u;
@@ -4028,6 +4239,23 @@ int c_main(int argc, char **argv)
                                         }
                                         last_tuned_nf = nf;
                                         if (trc == 0) seize_apply(fd, tres[0], nf);
+                                        /* Zero-seize stub: the stock search is NOT parked, so the first tune after a
+                                         * setup can miss (CUR_NF stays 0x0a00; stream then starts in the dup=1 /
+                                         * single-antenna fallback at ~-95 dB). A plain retune locks it (what a channel
+                                         * hop does), so repeat it, now that the stub is known to be active. */
+                                        if (fresh && trc == 0 && g_seize_stub && tres[0] != nf) {
+                                            /* A tune to the frequency it already reports is ignored, so go to a channel
+                                             * ~37 MHz away and come back, as a channel hop does. */
+                                            const u32 alt = (nf >= 0x0910u) ? nf - 37u : nf + 37u;
+                                            for (u32 rt = 0u; rt < 3u && trc == 0 && tres[0] != nf; rt++) {
+                                                sleep_ms(250u);
+                                                trc = s2_cmd(fd, CMD_TUNE_5G, alt, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                                sleep_ms(250u);
+                                                if (trc == 0) trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                            }
+                                            out_str(tres[0] == nf ? "[seize] stub: retune after setup locked\n"
+                                                                  : "[seize] stub: retune after setup did not lock\n");
+                                        }
                                         n3_ch0_gain_apply(fd);
                                         if (trc != 0) {
                                             /* Not sent (s2_cmd first reads a queued epoch; that read
@@ -4166,7 +4394,7 @@ int c_main(int argc, char **argv)
                             else if (starts_with(av, "hybrid")) cur_ant = 6u; /* DUAL when weak, best single when strong */
                             else {
                                 s32 v = parse_dec(av);
-                                if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 6u : (u32)v;  /* menu "DUAL" (5) -> hybrid on the N3 */
+                                if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 0u : (u32)v;  /* menu "DUAL" (5) -> AUTO single on the N3 */
                             }
                             /* The menu re-sends this on every apply: only an actual change may
                              * clear the DUAL fallback or re-arm the AUTO probe (a cold DMA restart). */
@@ -4335,6 +4563,18 @@ int c_main(int argc, char **argv)
                             }
                         } else if (starts_with(line, "set-ringlk ")) {
                             g_ring_lk = (parse_dec(line + 11) != 0) ? 1 : 0;   /* next stream request */
+                        } else if (starts_with(line, "set-cp ")) {
+                            u32 w = (parse_dec(line + 7) != 0) ? 1u : 0u;
+                            if (w != __atomic_load_n(&g_cp_want, __ATOMIC_RELAXED)) {
+                                __atomic_store_n(&g_cp_want, w, __ATOMIC_RELEASE);
+                                pipe_pending_reset = 1;
+                            }
+                            char cb[96], *q = cb;
+                            q = buf_str(q, "[cp] want=");   q = buf_u64(q, (u64)w);
+                            q = buf_str(q, " ready=");      q = buf_u64(q, (u64)__atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE));
+                            q = buf_str(q, " active=");     q = buf_u64(q, (u64)cp_offload_active());
+                            *q++ = '\n'; *q = 0;
+                            out_str(cb);
                         } else if (starts_with(line, "set-dcfit ")) {
                             g_dcfit = (parse_dec(line + 10) != 0) ? 1u : 0u;   /* next stream request */
                         } else if (starts_with(line, "set-ntsc-vflip ")) {
@@ -4400,6 +4640,9 @@ int c_main(int argc, char **argv)
                             const char *ap = line + 12;
                             g_ch0_gain = starts_with(ap, "stock") ? 0x4847u : (parse_hex(ap) & 0xffffu);
                             if (cur_mode == 1) n3_ch0_gain_apply(fd);
+                        } else if (starts_with(line, "set-ch0guard ")) {
+                            g_ch0_guard_on = (parse_dec(line + 13) != 0) ? 1 : 0;
+                            g_tpl_n = -1;
                         } else if (starts_with(line, "set-ch0agc ")) {
                             /* "set-ch0agc on|off [pk_hi pk_lo]" (decimal) */
                             const char *ap = line + 11;
@@ -4519,6 +4762,7 @@ int c_main(int argc, char **argv)
          * Demod worker beam-races half-fields live (~10 ms PAL / ~8.3 ms NTSC) with <133 us wake! */
         if (cur_mode == 1 && fd >= 0) {
             n3_ch0_gain_retry(fd);
+            n3_ch0_gain_guard(fd);
             int is_probe = 0;
             u32 asel;
             const u32 eff_ant = (cur_ant == 6u) ? (g_hyb_dual ? 5u : 0u) : cur_ant;
@@ -4536,13 +4780,13 @@ int c_main(int argc, char **argv)
                 asel = g_auto_ant_idx & 3u;
             }
             int cur_vmode = g_video_mode;
-            u32 cp_on = __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
-            const int w20 = wide20_active();
+            u32 cp_on = cp_offload_active();
+            const int w20 = wide20_active() && !cp_on;
             if (w20 && !g_bw20_pair_ok && now_us() - g_bw20_pair_try_us >= 500000ULL) {
                 g_bw20_pair_try_us = now_us();
                 (void)bw20_detect_pair(fd);
             }
-            const u32 fs15 = cp_on || w20;   /* 15.36 MSPS output: CP offload or the 20 MHz lag-2 path */
+            const u32 fs15 = cp_on;   /* 15.36 MSPS output: CP offload (N3 20 MHz uses the 3:2 path, see want_fs) */
             u32 probe_bytes = fs15 ? (g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B)
                                    : (g_locked_ntsc ? FM_FIELD_NTSC_10M_B : FM_FIELD_PAL_10M_B);
             u32 epoch_bytes = fs15 ? (g_locked_ntsc ? FM_EPOCH_NTSC_B : FM_EPOCH_PAL_B)
@@ -4559,13 +4803,14 @@ int c_main(int argc, char **argv)
                 if (w20) {
                     /* 1 antenna in the pair that ticks at bw=5 (the hook ignores the flag for 2 antennas) */
                     if (asel >= 4u) asel = 0u;
-                    asel = g_bw20_base + (asel & 1u);
-                    fm_flags |= FM_FLAG_WIDE20;
+                    asel = g_bw20_base + (asel & 1u);   /* no FM_FLAG_WIDE20 on the N3: see want_fs */
                 }
             }
-            if (g_ring_lk && asel < 4u) fm_flags |= FM_FLAG_RING_LK;
+            if (g_ring_lk && !cp_on && asel < 4u) fm_flags |= FM_FLAG_RING_LK;
             if (!is_probe && g_gapfill) fm_flags |= FM_FLAG_GAP_FILL;
-            if (!is_probe && g_dcfit)   fm_flags |= FM_FLAG_DC_FIT;
+            /* CP: the AP-side circle fit runs on uncached SHARERAM and holds back 4096 samples per job: ~2x the
+             * M7 lag and half the CP overruns (2026-12-14, OpenN3Display defaults it off too) */
+            if (!is_probe && g_dcfit && !cp_on) fm_flags |= FM_FLAG_DC_FIT;
             if (g_bigreq)               fm_flags |= FM_FLAG_BIGREQ;
             if (worker_ok && is_probe) {
                 /* Ultra-fast 4 ms 4-antenna simultaneous RF+FM-SNR diversity blitz probe!
@@ -4668,6 +4913,7 @@ int c_main(int argc, char **argv)
                  * the next one is pipelined behind it (see g_spec_req). */
                 static u32 s_last_stream_asel  = 0xffffffffu;
                 static int s_last_stream_vmode = -1;
+                static u32 s_last_stream_cp    = 0xffffffffu;
                 /* Publish the parameters first: the epoch signal wakes the worker, which would
                  * otherwise decode one window with the old vmode / sample rate. */
                 __atomic_store_n(&g_bb_freq,  cur_freq,        __ATOMIC_RELAXED);
@@ -4675,10 +4921,13 @@ int c_main(int argc, char **argv)
                 __atomic_store_n(&g_bb_ch,    cur_ch,          __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_ant,   sel_ant,         __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_chain, asel,            __ATOMIC_RELAXED);
+                __atomic_store_n(&g_bb_cp,    cp_on,           __ATOMIC_RELEASE);
                 __atomic_store_n(&g_bb_vmode, (u32)cur_vmode,  __ATOMIC_RELEASE);
-                if (pipe_pending_reset || asel != s_last_stream_asel || cur_vmode != s_last_stream_vmode) {
+                if (pipe_pending_reset || asel != s_last_stream_asel || cur_vmode != s_last_stream_vmode ||
+                    cp_on != s_last_stream_cp) {
                     s_last_stream_asel  = asel;
                     s_last_stream_vmode = cur_vmode;
+                    s_last_stream_cp    = cp_on;
                     bb_signal_epoch(pipe_pending_reset);
                     pipe_pending_reset = 0;
                 }
@@ -4736,7 +4985,7 @@ int c_main(int argc, char **argv)
                      * epoch is 4 fields (~82 ms PAL / ~68 ms NTSC), so streaks are 2-5 epochs */
                     /* N3 0900 late lock: CMD_TUNE_5G can time out (status 0xe0000003) while the radio settles on
                      * the channel a few seconds later. Poll CUR_NF once a second and apply the seize fix then. */
-                    if (!g_seize_on && last_tuned_nf) {
+                    if (!g_seize_on && !g_seize_stub && last_tuned_nf) {
                         static u64 s_late_lock_us;
                         u64 t_ll = now_us();
                         if (t_ll - s_late_lock_us >= 1000000ULL) {
@@ -4877,7 +5126,7 @@ int c_main(int argc, char **argv)
                      * first (what a manual digital -> analog switch does, which cleared it). */
                     run_rf_switch("revert");
                     ok_rec = (run_rf_switch("setup") == 0) && probe_hook_live(&fd);
-                    g_seize_on = 0;
+                    g_seize_on = 0; g_seize_stub = 0;
                     if (ok_rec) recov_fast_tries = 0u;
                 } else {
                     out_str("s2_sdr_daemon: Sparrow2 hook lost — auto-recovering volatile Analog RF...\n");

@@ -369,7 +369,9 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
     const uint32_t *src, void *dst, uint32_t n_groups4,
     cp_dsp_state_t *st, const int8_t *lut64, uint32_t mode)
 {
+#ifndef __clang__
     (void)src; (void)dst; (void)n_groups4; (void)st; (void)lut64; (void)mode;
+#endif
     __asm__ volatile(
         "push    {r4-r11, lr}\n\t"
         "sub     sp, sp, #44\n\t"           /* 36 + 44 = 80 B (8-byte aligned) */
