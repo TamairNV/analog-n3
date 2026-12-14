@@ -2746,16 +2746,25 @@ static void n3_ch0_db10_init(void)
 static void n3_ch0_learn(u32 pk)
 {
     if (!g_ch0_m_pk) return;
+    const u32 prev = g_ch0_m_pk;
+    g_ch0_m_pk = 0u;
     const int lo = g_ch0_m_from < g_ch0_m_to ? g_ch0_m_from : g_ch0_m_to;
     const int hi = g_ch0_m_from < g_ch0_m_to ? g_ch0_m_to : g_ch0_m_from;
     const int n = hi - lo;
-    const s32 db10 = (approx_20log10(g_ch0_m_pk ? g_ch0_m_pk : 1u) - approx_20log10(pk ? pk : 1u)) * 10;
-    g_ch0_m_pk = 0u;
-    if (n <= 0 || pk < 20u) return;             /* nothing measured / settled peak in the noise floor */
-    s32 per = (g_ch0_m_from < g_ch0_m_to) ? db10 / n : -db10 / n;
-    if (per < 5) per = 5;                       /* clamp to a plausible 0.5..8 dB per step */
-    if (per > 80) per = 80;
-    for (int j = lo; j < hi; j++) g_ch0_db10[j] = (s16)((g_ch0_db10[j] + per) / 2);
+    if (n <= 0 || hi > CH0_AGC_MAX_IDX + 1 || pk < 20u || prev < 20u) return;  /* nothing usable measured */
+    const s32 db10 = (approx_20log10(prev) - approx_20log10(pk)) * 10;
+    const s32 tot = (g_ch0_m_from < g_ch0_m_to) ? db10 : -db10;               /* dB*10 the step range really moved */
+    if (tot < 5 * n || tot > 80 * n) return;                                  /* outlier (fade/clip): ignore */
+    s32 old = 0;
+    for (int j = lo; j < hi; j++) old += g_ch0_db10[j];
+    if (old < 1) old = 1;
+    /* keep the learned shape, scale it so the range sums to what was measured (half-way, to smooth noise) */
+    for (int j = lo; j < hi; j++) {
+        s32 want = (g_ch0_db10[j] * tot) / old;
+        if (want < 5) want = 5;
+        if (want > 80) want = 80;
+        g_ch0_db10[j] = (s16)((g_ch0_db10[j] + want + 1) / 2);
+    }
 }
 
 /** CH0 AGC, once per stream epoch with the epoch's I/Q peak. In flight the peak swings ~40 dB in a fraction of
@@ -2776,7 +2785,10 @@ static void n3_ch0_agc(int fd, u32 pk)
         /* too hot: lower the gain by whole steps until the learned dB covers the gap to the aim */
         s32 need = pk_db10 - aim_db10, acc = 0;
         int n = 0;
-        while (ni + n < CH0_AGC_MAX_IDX && acc < need) { acc += g_ch0_db10[ni + n]; n++; }
+        while (ni + n < CH0_AGC_MAX_IDX && acc < need) {
+            if (n >= 1 && acc + g_ch0_db10[ni + n] / 2 > need) break;   /* the next step would overshoot the aim */
+            acc += g_ch0_db10[ni + n]; n++;
+        }
         ni += (n < 1) ? 1 : n;
         g_ch0_lo = 0u;
     } else if (pk < g_ch0_agc_pk_lo) {
@@ -4078,6 +4090,23 @@ int c_main(int argc, char **argv)
                                         }
                                         last_tuned_nf = nf;
                                         if (trc == 0) seize_apply(fd, tres[0], nf);
+                                        /* Zero-seize stub: the stock search is NOT parked, so the first tune after a
+                                         * setup can miss (CUR_NF stays 0x0a00; stream then starts in the dup=1 /
+                                         * single-antenna fallback at ~-95 dB). A plain retune locks it (what a channel
+                                         * hop does), so repeat it, now that the stub is known to be active. */
+                                        if (fresh && trc == 0 && g_seize_stub && tres[0] != nf) {
+                                            /* A tune to the frequency it already reports is ignored, so go to a channel
+                                             * ~37 MHz away and come back, as a channel hop does. */
+                                            const u32 alt = (nf >= 0x0910u) ? nf - 37u : nf + 37u;
+                                            for (u32 rt = 0u; rt < 3u && trc == 0 && tres[0] != nf; rt++) {
+                                                sleep_ms(250u);
+                                                trc = s2_cmd(fd, CMD_TUNE_5G, alt, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                                sleep_ms(250u);
+                                                if (trc == 0) trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                            }
+                                            out_str(tres[0] == nf ? "[seize] stub: retune after setup locked\n"
+                                                                  : "[seize] stub: retune after setup did not lock\n");
+                                        }
                                         n3_ch0_gain_apply(fd);
                                         if (trc != 0) {
                                             /* Not sent (s2_cmd first reads a queued epoch; that read
