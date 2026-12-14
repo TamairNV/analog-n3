@@ -2734,6 +2734,12 @@ static s16 g_ch0_db10[CH0_AGC_MAX_IDX + 2];
 static int g_ch0_db10_ready;
 static u32 g_ch0_m_pk;                          /* peak before the last step (0 = nothing to learn) */
 static int g_ch0_m_from, g_ch0_m_to;
+/* Overload memory: the lowest idx (highest gain) that just overloaded. The table has a ~10 dB step (idx 5->6) wider than
+ * the pk_lo..pk_hi window, so without this the AGC bounces hot/quiet forever. Never raise gain back to it for 60 s unless
+ * the peak collapses (signal really dropped). */
+static int g_ch0_hot = -1;
+static u64 g_ch0_hot_us;
+#define CH0_HOT_HOLD_US 60000000ULL
 
 static void n3_ch0_db10_init(void)
 {
@@ -2790,6 +2796,7 @@ static void n3_ch0_agc(int fd, u32 pk)
             acc += g_ch0_db10[ni + n]; n++;
         }
         ni += (n < 1) ? 1 : n;
+        g_ch0_hot = g_ch0_idx; g_ch0_hot_us = now_us();
         g_ch0_lo = 0u;
     } else if (pk < g_ch0_agc_pk_lo) {
         if (++g_ch0_lo >= 2u) {
@@ -2797,7 +2804,12 @@ static void n3_ch0_agc(int fd, u32 pk)
             s32 need = aim_db10 - pk_db10, acc = 0;
             const s32 hi_db10 = approx_20log10(g_ch0_agc_pk_hi) * 10 - 10;
             int n = 0;
-            while (ni - n > g_ch0_top) {
+            int floor_idx = g_ch0_top;
+            if (g_ch0_hot >= 0) {
+                if (pk < g_ch0_agc_pk_lo / 4u || now_us() - g_ch0_hot_us > CH0_HOT_HOLD_US) g_ch0_hot = -1;
+                else if (g_ch0_hot + 1 > floor_idx) floor_idx = g_ch0_hot + 1;   /* land one step below the idx that overloaded */
+            }
+            while (ni - n > floor_idx) {
                 const s32 d = g_ch0_db10[ni - n - 1];
                 if (acc + d / 2 > need) break;                   /* the next step would overshoot the aim */
                 if (pk_db10 + acc + d > hi_db10) break;          /* ... or reach the overload band */
