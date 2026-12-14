@@ -304,6 +304,21 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         d->tip = 0.8f * d->tip + 0.2f * mt;
         d->blank = 0.8f * d->blank + 0.2f * mb;
         d->sync_h = d->blank - d->tip;
+        /* The sync height is set by the transmitter's FM deviation, not the scene: learn it over ~4 s of clean
+         * strips and keep the fast estimate within +-10 % of it, so a few noisy strips in a fade cannot shrink
+         * the white span (blown highlights) or grow it (dull picture). As the G3 decoder's sync_h_long. */
+        if (found * 10 >= tried * 9) {
+            const float sh = mb - mt;
+            if (sh > 0.0f) {
+                if (d->sh_long_n < 1024) d->sh_long_n++;
+                d->sh_long += (sh - d->sh_long) / (float)d->sh_long_n;
+            }
+        }
+        if (d->sh_long_n >= 128) {
+            const float lo = 0.9f * d->sh_long, hi = 1.1f * d->sh_long;
+            const float sh = d->sync_h < lo ? lo : d->sync_h > hi ? hi : d->sync_h;
+            if (sh != d->sync_h) { d->tip = d->blank - sh; d->sync_h = sh; }
+        }
     }
     o->err = CVBS_OK;
     if (tried >= 8) {

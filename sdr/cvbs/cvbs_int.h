@@ -73,6 +73,7 @@ struct cvbs {
 
     /* levels (codes, polarity applied) */
     float   tip, blank, sync_h;
+    float   sh_long;  int sh_long_n;   /* long-term sync height from clean strips (anchor, G3 sync_h_long) */
 
     /* chroma */
     double  wsc;                     /* carrier, rad per input sample */
