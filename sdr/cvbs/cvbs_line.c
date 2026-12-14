@@ -417,6 +417,14 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
 #define RNAME render_f32
 #define RSUF _f32
 #define RATTR
+/* Cross-colour attenuation (2026-12-14, test_cvbs osd): 0.5 / 0.25 doubled the false colour on OSD glyph edges
+ * (0.045 vs 0.021) and kept no more real colour on bars or fine coloured texture than 0.8 / 0.15. */
+#ifndef XC_KM
+#define XC_KM 0.8f    /* chroma kept where the comb failed: 1 - XC_KM (cross-colour at glyph tops / bottoms) */
+#endif
+#ifndef XC_E0
+#define XC_E0 0.15f   /* luma step (fraction of the span over 4 px) above which chroma fades out (3x slope) */
+#endif
 #include "cvbs_render.inc"
 #undef CF
 #undef RNAME

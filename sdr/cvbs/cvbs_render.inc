@@ -107,7 +107,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
              * attenuated where it is mostly cross-colour (luma leaking into the chroma band): at sharp horizontal
              * luma steps (OSD glyph sides, fine detail) and where the comb found the lines disagreeing (vertical luma
              * steps: glyph tops and bottoms). Real colour loses ~1 px at such edges, below the chroma bandwidth. */
-            const CF c2f = (CF)2, c3f = (CF)3, c4f = (CF)4, c08 = (CF)0.5f, c015 = (CF)0.25f, c16 = (CF)(1.0f / 16.0f);
+            const CF c2f = (CF)2, c3f = (CF)3, c4f = (CF)4, c08 = (CF)XC_KM, c015 = (CF)XC_E0, c16 = (CF)(1.0f / 16.0f);
             for (int i = 0; i < CH; i++) {
                 CF km = kw[i - 2] > kw[i - 1] ? kw[i - 2] : kw[i - 1];   /* comb fallback, max over i-2 .. i+2 */
                 km = km > kw[i] ? km : kw[i];

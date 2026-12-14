@@ -35,6 +35,25 @@ static void picture(const gen_t *g, int fr, int x, int f, float *y, float *u, fl
     int rows2 = 2 * g->S->active_rows;
     *u = *v = 0.0f;
     if (g->picture == 1) { *y = (x / 40 == f % 14 + 1) ? 0.9f : 0.1f; return; }   /* bar sweeping right, 40 px/field */
+    if (g->picture == 2 && fr >= rows2 / 3 && x >= 320) {   /* OSD-like glyphs: white strokes, black outline, grey */
+        const int cx = x % 12, cr = fr % 18;
+        const int stroke = ((cx == 4 || cx == 5 || cx == 8 || cx == 9) && cr >= 3 && cr <= 14) ||
+                           ((cr == 3 || cr == 4 || cr == 13 || cr == 14) && cx >= 4 && cx <= 9) || (cr == 8 && cx >= 4 && cx <= 9);
+        int near = 0;
+        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+            const int x2 = (cx + dx + 12) % 12, r2 = (cr + dy + 18) % 18;
+            near |= ((x2 == 4 || x2 == 5 || x2 == 8 || x2 == 9) && r2 >= 3 && r2 <= 14) ||
+                    ((r2 == 3 || r2 == 4 || r2 == 13 || r2 == 14) && x2 >= 4 && x2 <= 9) || (r2 == 8 && x2 >= 4 && x2 <= 9);
+        }
+        *y = stroke ? 0.95f : near ? 0.02f : 0.45f;
+        return;
+    }
+    if (g->picture == 2 && fr >= rows2 / 3) {               /* textured orange (brick / grass-like): colour to keep */
+        const unsigned hsh = (unsigned)(fr * 2654435761u) >> 28;
+        *y = 0.55f + 0.2f * sinf(6.2831853f * ((float)x / 4.0f + (float)hsh / 16.0f));
+        *u = -0.12f; *v = 0.16f;
+        return;
+    }
     if (fr < rows2 / 3) {
         const float *c = bars[x * 8 / 640];
         *y = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
@@ -185,7 +204,7 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
 
 /* ---------------------------------------------------------------- checks on each field */
 
-typedef struct { const gen_t *g; int checked; double bar_err, grad_err, step_x; int nstep; double cgain, chue; int nc; double js, jss; int jn, jtorn; double gs, gss; int gn; } chk_t;
+typedef struct { const gen_t *g; int checked; double bar_err, grad_err, step_x; int nstep; double cgain, chue; int nc; double js, jss; int jn, jtorn; double gs, gss; int gn; double osd_c; int osd_n; double tex_c; int tex_n; } chk_t;
 
 static void px(uint32_t p, float *r, float *gg, float *b) { *r = (p >> 16 & 255) / 255.0f; *gg = (p >> 8 & 255) / 255.0f; *b = (p & 255) / 255.0f; }
 
@@ -239,6 +258,20 @@ static void check_field(const cvbs_t *d, int idx, void *ctx)
             nr += du * tu + dv * tv; ni += dv * tu - du * tv; dd += tu * tu + tv * tv;
         }
         c->cgain += sqrt(nr * nr + ni * ni) / dd; c->chue += atan2(ni, nr) * 180 / M_PI; c->nc++;
+    }
+    if (c->g->picture == 2) {   /* false colour on the OSD glyph area (should be 0) */
+        for (int yy = rows / 3 + 5; yy < rows - 5; yy++)
+            for (int x = 330; x < 630; x++) {
+                float r, gg, bb; px(fb[yy * 640 + x], &r, &gg, &bb);
+                float Y = 0.299f * r + 0.587f * gg + 0.114f * bb, U = 0.492f * (bb - Y), V = 0.877f * (r - Y);
+                c->osd_c += sqrt(U * U + V * V); c->osd_n++;
+            }
+        for (int yy = rows / 3 + 5; yy < rows - 5; yy++)
+            for (int x = 20; x < 300; x++) {
+                float r, gg, bb; px(fb[yy * 640 + x], &r, &gg, &bb);
+                float Y = 0.299f * r + 0.587f * gg + 0.114f * bb, U = 0.492f * (bb - Y), V = 0.877f * (r - Y);
+                c->tex_c += sqrt(U * U + V * V) / 0.2f; c->tex_n++;   /* truth |UV| = 0.2 */
+            }
     }
     {   /* grid timing error at the newest fit point vs the generator's true line start (sweep) */
         const double Lsec = 1.0 / c->g->S->fh, tsec = d->ga / c->g->fs + 3e-3;
@@ -343,6 +376,18 @@ int main(int argc, char **argv)
             double gm = c.gn ? c.gs / c.gn : 0, gsd = c.gn ? sqrt(c.gss / c.gn - gm * gm) : 0;
             printf("CNR %4.1f dB  fields %2d conc %5.1f%%  step rms %5.2f px  grid rms %5.2f px (%d)\n",
                    cn[i], r.fields, 100 * r.conc, sd, gsd * 640.0 / (52.6e-6 * g.fs), c.gn);
+        }
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "osd")) {             /* cross-colour on OSD glyphs vs chroma kept on bars */
+        const double cn[] = { 0, 20 };
+        for (int i = 0; i < 2; i++) {
+            gen_t g = { &CVBS_STD_NTSC_M, 10.24e6, cn[i], 0.6, 0, 2 };
+            chk_t c = { &g, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            bars = cn[i] > 0 ? BARS_LOW : BARS;
+            run_t r = run(&g, (long)(0.3 * 10.24e6), check_field, &c);
+            printf("CNR %4.1f  fields %2d  OSD false colour %.4f  textured colour kept %.3f  bar chroma gain %.3f\n", cn[i], r.fields,
+                   c.osd_n ? c.osd_c / c.osd_n : 0, c.tex_n ? c.tex_c / c.tex_n : 0, c.nc ? c.cgain / c.nc : 0);
         }
         return 0;
     }
