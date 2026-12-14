@@ -2107,6 +2107,36 @@ static int cp_pipe_flush(uint32_t *io_inflight, uint32_t *io_pub, uint32_t *io_m
 #endif
 static uint32_t g_rate_q20[3];       /* gap filler: ring bytes per 2^20 DWT cycles (EMA over streams): [dup2], [2] = 20 MHz */
 static volatile uint32_t g_lk_laps __attribute__((used));           /* N3 ring_lk: polls further apart than one ring lap (timeline lost) */
+#ifndef TARGET_G3_1400
+/* N3 0900: L1C replays pre-built CH0 SPI sequences from DTCM 0x71266000..0x71273fff, and keeps building new
+ * ones, each carrying its own gain: "0780 7c00 25<r25> 2d<r2d> 0780 7c00 2001 217d" (stock r25/r2d = 0x26/0x47,
+ * ~25 dB below ours). Every replay put the stock gain back on the chip (signal down 25-30 dB until the next
+ * write). Rewriting them from the daemon over USB stalled the stream (desyncs), so the hook does it here, at
+ * every epoch start, with the gain of the last inline CH0 write (g_n3_tpl_gain = 0x10000 | r25 << 8 | r2d,
+ * 0 = none yet). Only words in that exact pattern are touched. */
+static uint32_t g_n3_tpl_gain = 0u;
+static volatile uint32_t g_n3_tpl_fixes __attribute__((used));
+#define N3_TPL_LO 0x71266008u
+#define N3_TPL_HI 0x71273fe8u
+static __attribute__((noinline)) void n3_tpl_patch(void)
+{
+    if (!g_n3_tpl_gain) return;
+    const uint32_t w25 = 0x2500u | ((g_n3_tpl_gain >> 8) & 0xffu);
+    const uint32_t w2d = 0x2d00u | (g_n3_tpl_gain & 0xffu);
+    for (uint32_t a = N3_TPL_LO; a < N3_TPL_HI; a += 4u) {
+        const uint32_t w = REG32(a);
+        if ((w >> 8) != 0x25u || w == w25) continue;
+        if (REG32(a - 8u) != 0x780u || REG32(a - 4u) != 0x7c00u || (REG32(a + 4u) >> 8) != 0x2du ||
+            REG32(a + 8u) != 0x780u || REG32(a + 12u) != 0x7c00u || REG32(a + 16u) != 0x2001u ||
+            REG32(a + 20u) != 0x217du) continue;
+        REG32(a) = w25;
+        REG32(a + 4u) = w2d;
+        g_n3_tpl_fixes++;
+    }
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+}
+#endif
+
 static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_sel,
                             uint32_t bw_code, uint32_t flags)
 {
@@ -2148,8 +2178,14 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         g3_rfic_spi_write(0u, 0x25u, (bw_code >> 8) & 0xffu);
         g3_rfic_spi_write(0u, 0x2du, bw_code & 0xffu);
         g3_rfic_spi_write(0u, 0x7cu, (bw_code >> 16) & 0xffu);
+#ifndef TARGET_G3_1400
+        g_n3_tpl_gain = 0x10000u | (bw_code & 0xffffu);
+#endif
         bw_code = 0u;
     }
+#ifndef TARGET_G3_1400
+    n3_tpl_patch();
+#endif
     if (bw_code & 0x40000000u) {
         uint32_t gres[4];
         (void)g3_set_rx_gain(bw_code & 0xffu, 0u, gres);

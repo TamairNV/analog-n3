@@ -2358,7 +2358,7 @@ static volatile u32 g_gapfill = 1u;
 /* Circle-fit DC for the CP offload (ported from djAI; analog.cmd: set-dcfit 0|1): the hook fits the
  * receiver's stepping DC offset per <= 512 samples instead of the CP's slow mean tracker. */
 #define FM_FLAG_DC_FIT 16384u
-static volatile u32 g_dcfit = 1u;
+static volatile u32 g_dcfit = 1u;  /* N3: on (640/640 clean strips measured with it on, 2026-12-14); OpenN3Display runs it off with their CP path */
 /* 20 MHz analog RX (N3 port of djAI's bw=5 + lag-2 FM path): the hook reads a 30.72 MSPS ring and emits
  * 15.36 MSPS FM-S8. Off by default until tested on the N3. set-rxbw 10|20 resets the radio and sets it up
  * again, because the N3 L1C takes a new bandwidth only at a tune. */
@@ -2656,7 +2656,8 @@ static u64 g_hyb_us = 0ULL;   /* last switch to single: stay at least 1.5 s */
 #define HYB_DUAL_IDX   6
 #define HYB_SINGLE_N   12u
 
-static int g_ch0_inline = 1;           /* AGC steps ride on the next stream command (hook_n3_ch0agc) */
+static int g_tpl_n = -1;               /* stock CH0 gain templates found this setup, -1 = not scanned (n3_tpl_scan) */
+static int g_ch0_inline = 1;          /* AGC steps ride on the next stream command (hook_n3_ch0agc) */
 static s32 g_ch0_page = -1;            /* CH0 r7c as found at the last gain apply */
 static u32 g_ch0_pending = 0u;         /* inline CH0 gain word for the next CMD_IQ_FIELD_FM, 0 = none */
 static int g_ch0_agc = 1;
@@ -2850,6 +2851,7 @@ static void n3_ch0_gain_apply(int fd)
     g_ch0_retry = 0u;
     g_ch0_idx = -1;
     g_ch0_m_pk = 0u;
+    g_tpl_n = -1;   /* a tune may follow a fresh setup: find the stock gain templates again */
     if (fd < 0 || !g_n3_0900 || g_ch0_gain == 0u) return;
     const s32 pg = n3_ch0_page0(fd);
     g_ch0_page = pg;
@@ -2875,6 +2877,10 @@ static void n3_ch0_gain_apply(int fd)
     n3_ch0_page_restore(fd, pg);
     g_ch0_top = n3_ch0_tab_idx(g_ch0_gain >> 8);
     g_ch0_idx = (a >= 0 && (u32)a == (g_ch0_gain >> 8)) ? g_ch0_top : -1;
+    /* Hand the same gain to the hook inline (next stream command, no extra USB): the hook keeps the stock
+     * L1C CH0 gain templates at this value from then on (n3_tpl_patch in s2_ap_hook.c). */
+    if (g_ch0_idx >= 0 && g_ch0_inline)
+        g_ch0_pending = 0x20000000u | ((u32)(pg > 0 ? pg : 0) << 16) | (g_ch0_gain & 0xffffu);
     g_ch0_hi = g_ch0_lo = 0u;
     p = buf_str(p, " -> r25/r2d ");
     p = buf_hex16(p, (u32)(a < 0 ? 0xffff : a)); p = buf_str(p, "/");
@@ -2886,13 +2892,77 @@ static void n3_ch0_gain_apply(int fd)
  *  window, long after our tune-time write: the signal then sits 25-30 dB low until the next tune (seen 2026-12-14, the
  *  "signal gets worse and worse"; a plain re-write of the same value brought it straight back). So read r25 back about
  *  every 700 ms and put the AGC's index back when it differs. */
+/* Where the stock gain comes from (found 2026-12-14 by dumping L1C DTCM): L1C replays pre-built CH0 SPI sequences
+ * from DTCM 0x71266000..0x71273fff, and three of them carry "0780 7c00 2526 2d47 0780 7c00 2001 217d" (page 0,
+ * r25=0x26, r2d=0x47; at 0x71266d84, 0x712674cc and 0x71272310 on 0900), with the matching current-gain shadow at
+ * 0x71273e20/24. OpenN3Display patches the G3 template layout (0x2515/0x2516), which does not occur on the N3.
+ * Rewriting the r25/r2d words of these templates (and the shadow) makes the stock replays write OUR gain.
+ * Found by pattern after each tune, originals kept, never written unless the pattern is still there. */
+#define N3_TPL_LO 0x71266000u
+#define N3_TPL_HI 0x71274000u
+#define N3_TPL_MAX 8
+#define N3_SHADOW_R25 0x71273e20u
+static u32 g_tpl_addr[N3_TPL_MAX];
+static u32 g_tpl_val = 0u;        /* r25<<8|r2d last written to the templates, 0 = stock */
+static u32 g_tpl_buf[(N3_TPL_HI - N3_TPL_LO) / 4u];
+
+static void n3_tpl_scan(int fd)
+{
+    struct odji_rsp rsp;
+    g_tpl_n = 0; g_tpl_val = 0u;
+    for (u32 off = 0u; off < N3_TPL_HI - N3_TPL_LO; off += 2048u)
+        if (s2_cmd(fd, CMD_R32, N3_TPL_LO + off, 512u, 0, 0, &rsp, (u8 *)g_tpl_buf + off, 2048u, 2000) != 0 ||
+            rsp.len != 2048u) { g_tpl_n = -1; out_str("[ch0tpl] DTCM read failed\n"); return; }
+    const u32 nw = (N3_TPL_HI - N3_TPL_LO) / 4u;
+    for (u32 i = 2u; i + 6u < nw && g_tpl_n < N3_TPL_MAX; i++) {
+        const u32 *w = &g_tpl_buf[i];
+        if ((w[0] >> 8) == 0x25u && (w[1] >> 8) == 0x2du && w[-2] == 0x780u && w[-1] == 0x7c00u &&
+            w[2] == 0x780u && w[3] == 0x7c00u && w[4] == 0x2001u && w[5] == 0x217du)
+            g_tpl_addr[g_tpl_n++] = N3_TPL_LO + 4u * i;
+    }
+    char b[96], *p = b;
+    p = buf_str(p, "[ch0tpl] ");
+    p = buf_u64(p, (u64)g_tpl_n);
+    p = buf_str(p, " stock CH0 gain templates");
+    if (g_tpl_n > 0) {
+        const u32 v = g_tpl_buf[(g_tpl_addr[0] - N3_TPL_LO) / 4u];
+        p = buf_str(p, " (r25 "); p = buf_hex16(p, v & 0xffu); p = buf_str(p, ")");
+    }
+    p = buf_str(p, "\n"); *p = 0;
+    out_str(b);
+}
+
+/** Puts r25/r2d into every stock template (and the shadow) unless already there. */
+static void n3_tpl_set(int fd, u32 r25, u32 r2d)
+{
+    struct odji_rsp rsp;
+    u32 rb = 0u;
+    const u32 v = ((r25 & 0xffu) << 8) | (r2d & 0xffu);
+    if (g_tpl_n <= 0 || v == g_tpl_val) return;
+    for (int k = 0; k < g_tpl_n; k++) {
+        s2_cmd(fd, CMD_W32, g_tpl_addr[k], 0x2500u | (r25 & 0xffu), 0, 0, &rsp, &rb, 4u, 2000);
+        s2_cmd(fd, CMD_W32, g_tpl_addr[k] + 4u, 0x2d00u | (r2d & 0xffu), 0, 0, &rsp, &rb, 4u, 2000);
+    }
+    s2_cmd(fd, CMD_W32, N3_SHADOW_R25, r25 & 0xffu, 0, 0, &rsp, &rb, 4u, 2000);
+    s2_cmd(fd, CMD_W32, N3_SHADOW_R25 + 4u, r2d & 0xffu, 0, 0, &rsp, &rb, 4u, 2000);
+    g_tpl_val = v;
+}
+
 static u64 g_ch0_guard_us;
 static u32 g_ch0_guard_fix;
+static int g_ch0_guard_on = 0;   /* host-side template/readback guard (USB, stalls the stream); "set-ch0guard 1" */
 static void n3_ch0_gain_guard(int fd)
 {
     if (!g_ch0_agc || g_ch0_idx < 0 || g_ch0_top < 0 || g_ch0_retry != 0u || g_ch0_pending) return;
     const u64 t = now_us();
-    if (t - g_ch0_guard_us < 700000ULL) return;
+    /* Every USB command here stalls the stream: the 700 ms SPI readback alone caused ~0.6/s "[desync] decoder
+     * wanted samples ~740 ms ahead" re-acquires (2026-12-14; 0 with it off). With the stock templates rewritten the
+     * revert has no source, so only push template changes (no USB unless the AGC index moved) and keep the SPI
+     * readback as a slow fallback for when no template was found. */
+    if (!g_ch0_guard_on) return;   /* default off: the hook patches the stock templates (n3_tpl_patch) */
+    if (g_tpl_n < 0) n3_tpl_scan(fd);
+    if (g_tpl_n > 0) { n3_tpl_set(fd, N3_CH0_TAB[g_ch0_idx], N3_CH0_TAB[g_ch0_idx + 1]); return; }
+    if (t - g_ch0_guard_us < 5000000ULL) return;
     g_ch0_guard_us = t;
     const s32 pg = n3_ch0_page0(fd);
     const s32 cur = n3_ch0_spi_read(fd, 0x25u);
@@ -3956,7 +4026,7 @@ int c_main(int argc, char **argv)
     u32 cur_freq = 5806u;
     u32 cur_band = 4u;
     u32 cur_ch   = 5u;
-    u32 cur_ant  = 6u;  /* N3: hybrid (DUAL when weak, best single when strong) */
+    u32 cur_ant  = 0u;  /* N3: AUTO best single chain; MRC/DUAL tore the picture (ANT2 alone 2 errors/40 s vs DUAL 45) */
     u32 last_tuned_nf = 0u;
     s32 cur_dbm  = -105;
     u32 frames   = 0u;
@@ -4284,7 +4354,7 @@ int c_main(int argc, char **argv)
                             else if (starts_with(av, "hybrid")) cur_ant = 6u; /* DUAL when weak, best single when strong */
                             else {
                                 s32 v = parse_dec(av);
-                                if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 6u : (u32)v;  /* menu "DUAL" (5) -> hybrid on the N3 */
+                                if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 0u : (u32)v;  /* menu "DUAL" (5) -> AUTO single on the N3 */
                             }
                             /* The menu re-sends this on every apply: only an actual change may
                              * clear the DUAL fallback or re-arm the AUTO probe (a cold DMA restart). */
@@ -4518,6 +4588,9 @@ int c_main(int argc, char **argv)
                             const char *ap = line + 12;
                             g_ch0_gain = starts_with(ap, "stock") ? 0x4847u : (parse_hex(ap) & 0xffffu);
                             if (cur_mode == 1) n3_ch0_gain_apply(fd);
+                        } else if (starts_with(line, "set-ch0guard ")) {
+                            g_ch0_guard_on = (parse_dec(line + 13) != 0) ? 1 : 0;
+                            g_tpl_n = -1;
                         } else if (starts_with(line, "set-ch0agc ")) {
                             /* "set-ch0agc on|off [pk_hi pk_lo]" (decimal) */
                             const char *ap = line + 11;

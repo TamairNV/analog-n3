@@ -471,10 +471,14 @@ cmd_setup() {
             if [ -f "$ODJI_DIR/n3_ab_no_hold" ]; then
                 log_msg "N3AB search-hold skipped (n3_ab_no_hold)"
             else
+            # Opt-in A/B (touch $ODJI_DIR/n3_onx_mute): OpenN3Display's exact 2-word pair instead, 0x73029db0 ->
+            # 0x7320e040 (b 0x73029e34) together with 0x73029d94 -> 0x22022217 (movs r2,#2).
+            hold_word="0x7320e050"; hold_desc="b 0x73029e54"
+            [ -f "$ODJI_DIR/n3_onx_mute" ] && { hold_word="0x7320e040"; hold_desc="b 0x73029e34, OpenN3Display pair"; }
             pre_hold="$(lk_send_cmd "dw 0x73029db0 1" 200000)"
             if printf '%s' "$pre_hold" | grep -qi "7320d040"; then
-                lk_send_cmd "mw 0x73029db0 0x7320e050" 60000 >/dev/null
-                log_msg "N3 L1C2 search-hold applied (0x73029db0: beq -> b 0x73029e54)"
+                lk_send_cmd "mw 0x73029db0 $hold_word" 60000 >/dev/null
+                log_msg "N3 L1C2 search-hold applied (0x73029db0: beq -> $hold_desc)"
             else
                 log_msg "N3 L1C2 search-hold skipped: unexpected word at 0x73029db0 ($pre_hold)"
             fi
@@ -482,7 +486,7 @@ cmd_setup() {
             # Opt-in (touch $ODJI_DIR/n3_mutelock): OpenN3Display's second Mute-Lock word. Pins the L1C2 idle scan
             # state at rx_state==2 so the 320/480 ms mute windows never open. Guarded by the stock word (09122217).
             # Credit: nitinbngowda/OpenN3Display (GPL-3.0-or-later). Remove the flag file to go back to stock.
-            if [ -f "$ODJI_DIR/n3_mutelock" ]; then
+            if [ -f "$ODJI_DIR/n3_mutelock" ] || [ -f "$ODJI_DIR/n3_onx_mute" ]; then
                 pre_mute="$(lk_send_cmd "dw 0x73029d94 1" 200000)"
                 if printf '%s' "$pre_mute" | grep -qi "09122217"; then
                     lk_send_cmd "mw 0x73029d94 0x22022217" 60000 >/dev/null
