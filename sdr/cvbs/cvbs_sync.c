@@ -230,6 +230,31 @@ static void line_levels(const int8_t *a, int n, double e, double spu, float *tip
     *blank = k ? median_f(t, k) : 0.0f;
 }
 
+/* Line-period tolerance of the acquisition's edge pairs: 0.25 % (1.6 samples) found ~10 pairs per 10 ms on a weak
+ * link (noisy edges); 0.6 % still tells NTSC (63.56 us) from PAL (64 us) by the larger count, and the grid fit,
+ * the 1 % period check and the V-sync search after it reject a false lock. */
+#define ACQ_TOL 0.006
+
+/* Acquisition input: median of 5 (removes FM clicks up to 2 samples wide) then a centred 5-sample mean. The sync
+ * pulse (4.7 us = ~48 samples at 10.24 MSPS) and its edges' centres survive; noise spikes no longer break the
+ * edge pairs, so a weak link (clicks ~4 %: no lock ever, 2026-12-14 bench) locks and re-locks again. */
+static void acq_smooth(int8_t *a, int n)
+{
+    static int8_t t[ACQ_MAX];
+    if (n < 8) return;
+    for (int i = 0; i < n; i++) {
+        int w[5], k = 0;
+        for (int j = i - 2; j <= i + 2; j++) w[k++] = a[j < 0 ? 0 : j >= n ? n - 1 : j];
+        for (int x = 1; x < 5; x++) for (int y = x; y > 0 && w[y - 1] > w[y]; y--) { int q = w[y]; w[y] = w[y - 1]; w[y - 1] = q; }
+        t[i] = (int8_t)w[2];
+    }
+    int acc = 2 * t[0] + t[0] + t[1] + t[2];
+    for (int i = 0; i < n; i++) {
+        a[i] = (int8_t)((acc + (acc >= 0 ? 2 : -2)) / 5);
+        acc += t[i + 3 < n ? i + 3 : n - 1] - t[i - 2 < 0 ? 0 : i - 2];
+    }
+}
+
 /* Lock onto the newest ~1.3 fields: levels, standard, line grid of the newest contiguous stretch, newest V-sync.
  * On success the field after that V-sync is the next to build and 1 is returned. */
 int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v)
@@ -249,6 +274,7 @@ int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v)
         int x = (int8_t)v->buf[(s + i) & v->mask];
         d->acq[i] = (int8_t)(d->cfg.invert ? (x == -128 ? 127 : -x) : x);
     }
+    acq_smooth(d->acq + (n - nq), (int)nq);
 
     /* levels: 1st / 50th percentile (of the newest 10 ms), then refine from the sync pulses found with it */
     uint32_t h[256], cnt = 0;
@@ -268,15 +294,16 @@ int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v)
             double dd = e[i] - e[i - 1];
             for (int c = 0; c < 2; c++) {
                 double Ln = (double)d->cfg.fs / (c ? CVBS_STD_PAL_BG.fh : CVBS_STD_NTSC_M.fh);
-                per += m_fabs(dd - Ln) < 0.0025 * Ln;
+                per += m_fabs(dd - Ln) < ACQ_TOL * Ln;
             }
         }
-        if (per < 15) { DBG("acq: no line rhythm (%d)\n", per); return 0; }
+        if (per < 10) { DBG("acq: no line rhythm (%d)\n", per); return 0; }
     }
     for (uint64_t i = 0; i < n - nq; i++) {
         int x = (int8_t)v->buf[(s + i) & v->mask];
         d->acq[i] = (int8_t)(d->cfg.invert ? (x == -128 ? 127 : -x) : x);
     }
+    acq_smooth(d->acq, (int)(n - nq));   /* the newest nq are smoothed already */
     int ne = h_edges(d->acq, (int)n, thr, spu, e, 4096);
     if (ne < 100) { DBG("acq: fail at line %d\n", __LINE__); return 0; }
     float tips[96], blanks[96];
@@ -300,11 +327,11 @@ int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v)
         int k = 0;
         for (int i = ne - 1; i > 0 && k < 512; i--) {
             double dd = e[i] - e[i - 1];
-            if (m_fabs(dd - Ln) < 0.0025 * Ln) dl[k++] = (float)dd;
+            if (m_fabs(dd - Ln) < ACQ_TOL * Ln) dl[k++] = (float)dd;
         }
         if (k > bestc) { bestc = k; stdp = cand[c]; L0 = k ? median_f(dl, k) : Ln; }
     }
-    if (!stdp || bestc < 50) { DBG("acq: fail at line %d\n", __LINE__); return 0; }
+    if (!stdp || bestc < 35) { DBG("acq: fail at line %d\n", __LINE__); return 0; }
     cvbs_set_std(d, stdp);
 
     /* newest contiguous stretch on one grid: walk back from the newest edge, stop at 8 off-grid in a row */
@@ -313,7 +340,7 @@ int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v)
     for (int i = ne - 1; i >= 0; i--) {
         double x = m_round((e[i] - e[ne - 1]) / b);
         double r = e[i] - (a + b * x);
-        if (m_fabs(r) < 3.0) {
+        if (m_fabs(r) < 4.0) {
             el[m] = (int64_t)x; ea[m] = e[i]; m++; off = 0;
             if (m == 48 || (m > 48 && (m & 63) == 0)) {         /* refit */
                 double sx = 0, sy = 0, sxx = 0, sxy = 0;
@@ -321,7 +348,7 @@ int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v)
                 double den = m * sxx - sx * sx;
                 if (den > 0.0) { b = (m * sxy - sx * sy) / den; a = (sy - b * sx) / m; }
             }
-        } else if (++off >= 8) break;
+        } else if (++off >= 16) break;
     }
     if (m < 60) { DBG("acq: fail at line %d\n", __LINE__); return 0; }
     {   /* final fit, outliers out */
