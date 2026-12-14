@@ -476,6 +476,16 @@ cmd_setup() {
             # N3 0900 6 ms seize fix (0x73052e1c f0084620 -> f008e001) is NOT applied here: in place before the
             # first tune it parks the stock search and the tune never locks (status 0xe0000003). s2_sdr_daemon
             # applies it after a locked tune (seize_apply) when $ODJI_DIR/n3_seize_fix exists.
+            # Read-only LK diagnostics (dw only), when $ODJI_DIR/n3_diag_lk exists: words OpenN3Display
+            # patches on 0900 (CP idle 0x70003bc4/8, CP ITCM tail, 0x73068000 stub site, gain LUT
+            # 0x73002e34) and the SHARERAM our ring shares above 0x7330d000. Logged as "N3DIAG".
+            if [ -f "$ODJI_DIR/n3_diag_lk" ]; then
+                for a in "0x70003bc0 4" "0x7006c000 4" "0x7006e500 4" "0x7006fff0 4" "0x73068000 4" \
+                         "0x73002e34 17" "0x73052e1c 2" "0x73029d94 1" "0x7330d000 8" "0x733b0000 4"; do
+                    d="$(lk_send_cmd "dw $a" 250000 | tr '\r\n' '  ')"
+                    log_msg "N3DIAG dw $a: $d"
+                done
+            fi
         fi
         log_msg "L1C Band 4 expanded to 5470.5-5969.5 MHz"
     else
