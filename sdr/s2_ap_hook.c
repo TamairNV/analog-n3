@@ -290,6 +290,22 @@ static __attribute__((noinline)) uint32_t rxdfe_arm_dma_nowait(
     return old_wr;
 }
 
+#ifndef TARGET_G3_1400
+/* N3 0900 zero-seize gate. Uncached L1C DTCM flag (L1C 0x2004fff0 == AP 0x7124fff0) read by the 48-byte stub
+ * that s2_rf_switch.sh installs at 0x73068000 when $ODJI_DIR/n3_zero_seize exists (hook of the final IPC send at
+ * 0x73052e1e). 0 = stock pass-through (boot, tune, digital restore). 1 = while the RXDFE DMA streams: the stub
+ * zeroes byte [r0+0x17] of the 0xc44b message, which stops the stock 6 ms receiver seizes, and it keeps
+ * forwarding every message, so the stock search state machine keeps running and retunes stay instant (the old
+ * n3_seize_fix word skipped the send, which parked the search and made every retune need a radio reset).
+ * Stub and flag design: OpenN3Display (nitinbngowda, GPL-3.0-or-later). Without the stub the word is unused. */
+#define N3_SEIZE_GATE_FLAG_ADDR  0x7124fff0u
+static inline void n3_set_seize_suppress(int suppress)
+{
+    REG32(N3_SEIZE_GATE_FLAG_ADDR) = suppress ? 1u : 0u;
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+}
+#endif
+
 static __attribute__((noinline)) int rxdfe_arm_dma_wait(
     uint32_t base, uint32_t ring_base, uint32_t ring_len,
     uint32_t dma_cfg, uint32_t expected_ctl, uint32_t wait_span, uint32_t *out_start_wr)
@@ -316,6 +332,8 @@ static void stop_warm_dma_if_active(void)
     }
 #ifdef TARGET_G3_1400
     cp_idle_hint();
+#else
+    n3_set_seize_suppress(0);
 #endif
 }
 
@@ -764,6 +782,7 @@ static uint32_t set_bw_code(uint32_t bw)
     /* N3 (2026-12-12): with byte 2 = 5 (0x00050402) the analog tune still runs at 15.36 MSPS; setting byte 1
      * to 5 as well (0x00050502) crashes the radio at every stream start. 20 MHz on the N3 needs the L1C
      * bandwidth path found first. */
+    n3_set_seize_suppress(0);
     uint32_t cur = REG32(L1C_SCAN_BW);
     REG32(L1C_SCAN_BW) = (cur & 0x0000ffffu) | (bw << 16);
     __asm__ volatile("dsb sy\n\t" ::: "memory");
@@ -2253,6 +2272,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             }
         }
         g_warm_ctl = 0u;
+#ifndef TARGET_G3_1400
+        n3_set_seize_suppress(0);
+#endif
         uint32_t start_wr = 0u;
         if (!rxdfe_arm_dma_wait(base, ring_base, ring_len, 0x00103100u,
                                 expected_ctl, 0x00040000u, &start_wr)) {
@@ -2260,6 +2282,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000005u, NULL, 0u);
             return;
         }
+#ifndef TARGET_G3_1400
+        n3_set_seize_suppress(1);
+#endif
         /* Wait 2 ms on dual_mrc cold start so L1C's 1 ms ISR latches the 0x0c mux into HW
          * before probing dup2 (otherwise ring[0..64K] can still contain a 0x04 subframe!). */
         if (dual_mrc) {

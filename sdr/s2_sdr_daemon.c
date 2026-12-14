@@ -1618,6 +1618,7 @@ static volatile s32 g_rf_gain_idx  = 12; /* 0..13 (12 = stock 0 dB: r21=0x7c, r2
 static u32          g_agc_hi_streak  = 0u;
 static u32          g_agc_low_streak = 0u;
 static int g_seize_on = 0;   /* N3 seize fix word is live on the radio (see seize_apply) */
+static int g_seize_stub = 0; /* N3 zero-seize stub is live (s2_rf_switch.sh, n3_zero_seize): nothing to patch, retunes stay instant */
 static int g_n3_0900  = 0;   /* seize word seen (stock or patched): N3 0900 L1C2, no AUTO gain steps */
 static volatile u32 g_inline_gain    = 1u;  /* see request_rf_gain_idx */
 static s32          g_gain_pending   = -1;  /* inline gain step for the next stream request */
@@ -2032,7 +2033,7 @@ static int ensure_analog_rf(int *fdp)
     sys_unlink(PATH_ANALOG_ON);
     out_str("s2_sdr_daemon: running on-device volatile Analog RF setup...\n");
     int rc = run_rf_switch("setup");
-    g_seize_on = 0; /* fresh radio images: the seize word is stock again */
+    g_seize_on = 0; g_seize_stub = 0; /* fresh radio images: the seize word is stock again */
     if (rc != 0) {
         err_str("s2_sdr_daemon: volatile Analog RF setup failed\n");
         g_rf_hooked = 0;
@@ -2058,7 +2059,7 @@ static void revert_to_stock_digital(int *fdp)
     out_str("s2_sdr_daemon: reverting Sparrow2 to stock DJI O4 digital RF...\n");
     run_rf_switch("revert");
     g_rf_hooked = 0;
-    g_seize_on = 0;
+    g_seize_on = 0; g_seize_stub = 0;
 }
 
 static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
@@ -2591,6 +2592,7 @@ static void bb_resume_worker(void)
 #define SEIZE_ADDR  0x73052e1cu
 #define SEIZE_STOCK 0xf0084620u
 #define SEIZE_PATCH 0xf008e001u
+#define SEIZE_STUB  0xf0154620u   /* zero-seize stub hook word (s2_rf_switch.sh, from OpenN3Display) */
 
 /**
  * Applies the seize fix after a locked tune, if the opt-in file exists.
@@ -2602,9 +2604,14 @@ static void seize_apply(int fd, u32 cur, u32 nf)
 {
     struct odji_rsp rsp;
     u32 w = 0u, rb = 0u;
-    if (fd < 0 || g_seize_on) return;
+    if (fd < 0 || g_seize_on || g_seize_stub) return;
     if (s2_cmd(fd, CMD_R32, SEIZE_ADDR, 1u, 0, 0, &rsp, &w, 4u, 1000) != 0 || rsp.len < 4u) return;
-    if (w == SEIZE_STOCK || w == SEIZE_PATCH) g_n3_0900 = 1;
+    if (w == SEIZE_STOCK || w == SEIZE_PATCH || w == SEIZE_STUB) g_n3_0900 = 1;
+    if (w == SEIZE_STUB) {
+        if (!g_seize_stub) out_str("[seize] N3 zero-seize stub active (retunes stay instant)\n");
+        g_seize_stub = 1;
+        return;
+    }
     if (w == SEIZE_PATCH) { g_seize_on = 1; return; }
     if (w != SEIZE_STOCK || cur != nf) return;
     s64 ffd = sys_open(ODJI_DIR "/n3_seize_fix", O_RDONLY, 0);
@@ -2718,12 +2725,37 @@ static void n3_ch0_set_idx(int fd, int i)
     g_ch0_idx = i;
 }
 
-/** Steps of ~2 dB between pk and the AGC's aim (the middle of pk_lo..pk_hi), 0 if within 2 dB. */
-static int n3_ch0_steps(u32 pk)
+/* Learned gain-step size. The CH0 table is not uniform: around idx 4..8 one step is ~5-6 dB, elsewhere ~1.5 dB, so
+ * a fixed 2 dB/step model overshoots (peak 600 -> 130) and the AGC then climbs back: a limit cycle heard/seen as
+ * gain pumping. g_ch0_db10[j] = dB*10 the peak falls going from idx j to j+1 (gain down). It starts at 2 dB and is
+ * refined from the peak before/after each real step. */
+#define CH0_DB10_INIT 20
+static s16 g_ch0_db10[CH0_AGC_MAX_IDX + 2];
+static int g_ch0_db10_ready;
+static u32 g_ch0_m_pk;                          /* peak before the last step (0 = nothing to learn) */
+static int g_ch0_m_from, g_ch0_m_to;
+
+static void n3_ch0_db10_init(void)
 {
-    const u32 aim = (g_ch0_agc_pk_hi + g_ch0_agc_pk_lo) / 2u;
-    const s32 db = approx_20log10(aim) - approx_20log10(pk ? pk : 1u);
-    return (int)(db / 2);
+    if (g_ch0_db10_ready) return;
+    for (int j = 0; j < CH0_AGC_MAX_IDX + 2; j++) g_ch0_db10[j] = CH0_DB10_INIT;
+    g_ch0_db10_ready = 1;
+}
+
+/** Learn the real step size from the first settled peak after a step. */
+static void n3_ch0_learn(u32 pk)
+{
+    if (!g_ch0_m_pk) return;
+    const int lo = g_ch0_m_from < g_ch0_m_to ? g_ch0_m_from : g_ch0_m_to;
+    const int hi = g_ch0_m_from < g_ch0_m_to ? g_ch0_m_to : g_ch0_m_from;
+    const int n = hi - lo;
+    const s32 db10 = (approx_20log10(g_ch0_m_pk ? g_ch0_m_pk : 1u) - approx_20log10(pk ? pk : 1u)) * 10;
+    g_ch0_m_pk = 0u;
+    if (n <= 0 || pk < 20u) return;             /* nothing measured / settled peak in the noise floor */
+    s32 per = (g_ch0_m_from < g_ch0_m_to) ? db10 / n : -db10 / n;
+    if (per < 5) per = 5;                       /* clamp to a plausible 0.5..8 dB per step */
+    if (per > 80) per = 80;
+    for (int j = lo; j < hi; j++) g_ch0_db10[j] = (s16)((g_ch0_db10[j] + per) / 2);
 }
 
 /** CH0 AGC, once per stream epoch with the epoch's I/Q peak. In flight the peak swings ~40 dB in a fraction of
@@ -2735,15 +2767,31 @@ static void n3_ch0_agc(int fd, u32 pk)
     if (!g_ch0_agc || g_ch0_idx < 0 || g_ch0_top < 0 || g_ch0_retry != 0u) return;
     if (g_ch0_pending) return;                  /* step not sent yet */
     if (g_ch0_hold) { g_ch0_hold--; return; }   /* the last step lands one epoch later: skip its stale peaks */
+    n3_ch0_db10_init();
+    n3_ch0_learn(pk);
+    const s32 aim_db10 = approx_20log10((g_ch0_agc_pk_hi + g_ch0_agc_pk_lo) / 2u) * 10;
+    const s32 pk_db10  = approx_20log10(pk ? pk : 1u) * 10;
     int ni = g_ch0_idx;
     if (pk >= g_ch0_agc_pk_hi) {
-        int n = -n3_ch0_steps(pk);
+        /* too hot: lower the gain by whole steps until the learned dB covers the gap to the aim */
+        s32 need = pk_db10 - aim_db10, acc = 0;
+        int n = 0;
+        while (ni + n < CH0_AGC_MAX_IDX && acc < need) { acc += g_ch0_db10[ni + n]; n++; }
         ni += (n < 1) ? 1 : n;
         g_ch0_lo = 0u;
     } else if (pk < g_ch0_agc_pk_lo) {
         if (++g_ch0_lo >= 2u) {
-            int n = n3_ch0_steps(pk);
-            ni -= (n < 1) ? 1 : n;
+            /* too quiet: raise by the steps that land nearest the aim, and never into the overload band */
+            s32 need = aim_db10 - pk_db10, acc = 0;
+            const s32 hi_db10 = approx_20log10(g_ch0_agc_pk_hi) * 10 - 10;
+            int n = 0;
+            while (ni - n > g_ch0_top) {
+                const s32 d = g_ch0_db10[ni - n - 1];
+                if (acc + d / 2 > need) break;                   /* the next step would overshoot the aim */
+                if (pk_db10 + acc + d > hi_db10) break;          /* ... or reach the overload band */
+                acc += d; n++;
+            }
+            ni -= n;                                              /* n = 0: a single step would overshoot, hold */
             g_ch0_lo = 0u;
         }
     } else {
@@ -2754,6 +2802,7 @@ static void n3_ch0_agc(int fd, u32 pk)
     if (ni == g_ch0_idx) return;
     const u64 t0 = now_us();
     const int from = g_ch0_idx;
+    g_ch0_m_pk = pk; g_ch0_m_from = from; g_ch0_m_to = ni;
     if (g_ch0_inline && g_ch0_page >= 0) {     /* applied by the hook at the next epoch start: no USB stall */
         g_ch0_pending = 0x20000000u | ((u32)g_ch0_page << 16) | ((u32)N3_CH0_TAB[ni] << 8) | N3_CH0_TAB[ni + 1];
         g_ch0_idx = ni;
@@ -2776,6 +2825,7 @@ static void n3_ch0_gain_apply(int fd)
 {
     g_ch0_retry = 0u;
     g_ch0_idx = -1;
+    g_ch0_m_pk = 0u;
     if (fd < 0 || !g_n3_0900 || g_ch0_gain == 0u) return;
     const s32 pg = n3_ch0_page0(fd);
     g_ch0_page = pg;
@@ -2844,7 +2894,7 @@ static void seize_reload(int *fdp)
     }
     run_rf_switch("revert");
     g_rf_hooked = 0;
-    g_seize_on = 0;
+    g_seize_on = 0; g_seize_stub = 0;
 }
 
 /* Stream exact `total` bytes directly from USB 3.0 Bulk IN into g_bb_ring as EVERY 2048 B
@@ -4736,7 +4786,7 @@ int c_main(int argc, char **argv)
                      * epoch is 4 fields (~82 ms PAL / ~68 ms NTSC), so streaks are 2-5 epochs */
                     /* N3 0900 late lock: CMD_TUNE_5G can time out (status 0xe0000003) while the radio settles on
                      * the channel a few seconds later. Poll CUR_NF once a second and apply the seize fix then. */
-                    if (!g_seize_on && last_tuned_nf) {
+                    if (!g_seize_on && !g_seize_stub && last_tuned_nf) {
                         static u64 s_late_lock_us;
                         u64 t_ll = now_us();
                         if (t_ll - s_late_lock_us >= 1000000ULL) {
@@ -4877,7 +4927,7 @@ int c_main(int argc, char **argv)
                      * first (what a manual digital -> analog switch does, which cleared it). */
                     run_rf_switch("revert");
                     ok_rec = (run_rf_switch("setup") == 0) && probe_hook_live(&fd);
-                    g_seize_on = 0;
+                    g_seize_on = 0; g_seize_stub = 0;
                     if (ok_rec) recov_fast_tries = 0u;
                 } else {
                     out_str("s2_sdr_daemon: Sparrow2 hook lost — auto-recovering volatile Analog RF...\n");

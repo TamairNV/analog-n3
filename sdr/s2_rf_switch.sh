@@ -479,6 +479,18 @@ cmd_setup() {
                 log_msg "N3 L1C2 search-hold skipped: unexpected word at 0x73029db0 ($pre_hold)"
             fi
             fi
+            # Opt-in (touch $ODJI_DIR/n3_mutelock): OpenN3Display's second Mute-Lock word. Pins the L1C2 idle scan
+            # state at rx_state==2 so the 320/480 ms mute windows never open. Guarded by the stock word (09122217).
+            # Credit: nitinbngowda/OpenN3Display (GPL-3.0-or-later). Remove the flag file to go back to stock.
+            if [ -f "$ODJI_DIR/n3_mutelock" ]; then
+                pre_mute="$(lk_send_cmd "dw 0x73029d94 1" 200000)"
+                if printf '%s' "$pre_mute" | grep -qi "09122217"; then
+                    lk_send_cmd "mw 0x73029d94 0x22022217" 60000 >/dev/null
+                    log_msg "N3 mute-lock applied (0x73029d94 -> 22022217)"
+                else
+                    log_msg "N3 mute-lock skipped: unexpected word at 0x73029d94 ($pre_mute)"
+                fi
+            fi
             # A/B: two N3 0900 RAM patches from github.com/resefsew/AnalG3N (GPL-3, loader/assets/payload/n3/
             # s2_rf_switch.sh n3_profile_one + Keep2). Untested by us; each written only if the exact stock word
             # is there, then read back. RAM only, undone by a radio reset like everything else here.
@@ -501,6 +513,35 @@ cmd_setup() {
             [ -f "$ODJI_DIR/n3_ab_profile1" ] && n3_ab_patch profile1 0x73029c64 7ba29906 22019906
             [ -f "$ODJI_DIR/n3_ab_keep2" ] && n3_ab_patch keep2 0x710383ec 2104d015 2104d001
             log_msg "N3AB arm: no_hold=$([ -f "$ODJI_DIR/n3_ab_no_hold" ] && echo 1 || echo 0) profile1=$([ -f "$ODJI_DIR/n3_ab_profile1" ] && echo 1 || echo 0) keep2=$([ -f "$ODJI_DIR/n3_ab_keep2" ] && echo 1 || echo 0)"
+            # N3 0900 zero-seize stub (opt-in: $ODJI_DIR/n3_zero_seize). 48 bytes at 0x73068000 hook the final IPC send
+            # of the L1C2 decode request (bl at 0x73052e1e). The stub always forwards every message, so the stock
+            # search state machine keeps running and retunes stay instant, and while the AP hook streams (flag
+            # 0x7124fff0 = 1) it zeroes byte [r0+0x17] of message 0xc44b, which stops the stock 6 ms seizes.
+            # It also points the stock RXDFE DMA pointers [r0+0x1c..+0x28] at 0x73200000. Design and words from
+            # OpenN3Display (nitinbngowda, GPL-3.0-or-later). Applied only on the exact stock words, read back after.
+            # Replaces n3_seize_fix (the daemon recognises the stub word and then leaves the seize word alone).
+            if [ -f "$ODJI_DIR/n3_zero_seize" ]; then
+                zs_site="$(lk_send_cmd "dw 0x73068000 1" 250000)"
+                printf '%s' "$zs_site" | grep -qi "00000000" || zs_site="$(lk_send_cmd "dw 0x73068000 1" 250000)"
+                zs_hook="$(lk_send_cmd "dw 0x73052e1c 1" 250000)"
+                printf '%s' "$zs_hook" | grep -qi "f0084620" || zs_hook="$(lk_send_cmd "dw 0x73052e1c 1" 250000)"
+                if printf '%s' "$zs_site" | grep -qi "00000000" && printf '%s' "$zs_hook" | grep -qi "f0084620"; then
+                    lk_send_cmd "mw 0x7124fff0 0x00000000" 60000 >/dev/null
+                    n3_zs_off=0
+                    for w in c024f8df 1000f8dc 8982b159 434bf24c d106429a 75c22200 61c24a04 62426202 \
+                             f7f36282 bf00bde9 2004fff0 73200000; do
+                        lk_send_cmd "mw $(printf '0x%08x' $((0x73068000 + n3_zs_off))) 0x$w" 60000 >/dev/null
+                        n3_zs_off=$((n3_zs_off + 4))
+                    done
+                    lk_send_cmd "mw 0x73052e1c 0xf0154620" 60000 >/dev/null
+                    lk_send_cmd "mw 0x73052e20 0xb015f8ef" 60000 >/dev/null
+                    zs_rb="$(lk_send_cmd "dw 0x73052e1c 2" 250000 | tr '\r\n' '  ')"
+                    zs_rs="$(lk_send_cmd "dw 0x73068000 12" 250000 | tr '\r\n' '  ')"
+                    log_msg "N3ZS stub applied; hook readback: $zs_rb stub readback: $zs_rs"
+                else
+                    log_msg "N3ZS skipped: unexpected words (site=$zs_site hook=$zs_hook)"
+                fi
+            fi
             # N3 0900 6 ms seize fix (0x73052e1c f0084620 -> f008e001) is NOT applied here: in place before the
             # first tune it parks the stock search and the tune never locks (status 0xe0000003). s2_sdr_daemon
             # applies it after a locked tune (seize_apply) when $ODJI_DIR/n3_seize_fix exists.
