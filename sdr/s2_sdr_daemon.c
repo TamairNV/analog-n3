@@ -2882,6 +2882,33 @@ static void n3_ch0_gain_apply(int fd)
     out_str(b);
 }
 
+/** The stock L1C search rewrites CH0 r25/r2d with its own gain (0x26/0x25, ~25 dB less) whenever it reopens a receive
+ *  window, long after our tune-time write: the signal then sits 25-30 dB low until the next tune (seen 2026-12-14, the
+ *  "signal gets worse and worse"; a plain re-write of the same value brought it straight back). So read r25 back about
+ *  every 700 ms and put the AGC's index back when it differs. */
+static u64 g_ch0_guard_us;
+static u32 g_ch0_guard_fix;
+static void n3_ch0_gain_guard(int fd)
+{
+    if (!g_ch0_agc || g_ch0_idx < 0 || g_ch0_top < 0 || g_ch0_retry != 0u || g_ch0_pending) return;
+    const u64 t = now_us();
+    if (t - g_ch0_guard_us < 700000ULL) return;
+    g_ch0_guard_us = t;
+    const s32 pg = n3_ch0_page0(fd);
+    const s32 cur = n3_ch0_spi_read(fd, 0x25u);
+    n3_ch0_page_restore(fd, pg);
+    if (cur > 0 && (u32)cur != N3_CH0_TAB[g_ch0_idx]) {
+        n3_ch0_set_idx(fd, g_ch0_idx);
+        g_ch0_hold = 1u;
+        g_ch0_guard_fix++;
+        char b[96], *p = b;
+        p = buf_str(p, "[ch0guard] gain had reverted to r25 "); p = buf_hex16(p, (u32)cur);
+        p = buf_str(p, ", rewritten (idx "); p = buf_u64(p, (u64)g_ch0_idx); p = buf_str(p, ", #"); p = buf_u64(p, g_ch0_guard_fix);
+        p = buf_str(p, ")\n"); *p = 0;
+        out_str(b);
+    }
+}
+
 /** From the analog stream loop: one quiet CH0 retry every CH0_RETRY_US while one is pending. */
 static void n3_ch0_gain_retry(int fd)
 {
@@ -4610,6 +4637,7 @@ int c_main(int argc, char **argv)
          * Demod worker beam-races half-fields live (~10 ms PAL / ~8.3 ms NTSC) with <133 us wake! */
         if (cur_mode == 1 && fd >= 0) {
             n3_ch0_gain_retry(fd);
+            n3_ch0_gain_guard(fd);
             int is_probe = 0;
             u32 asel;
             const u32 eff_ant = (cur_ant == 6u) ? (g_hyb_dual ? 5u : 0u) : cur_ant;
