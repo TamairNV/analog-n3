@@ -30,6 +30,8 @@ sleep 3
 [ -f $S/DISABLED ] && { log "DISABLED, stay stock"; exit 0; }
 
 if ! pidof s2_sdr_daemon >/dev/null; then
+    # keep the last session's log (a flight's perf / conceal / slip history) across the reboot
+    [ -s $S/sdr-daemon.log ] && mv -f $S/sdr-daemon.log $S/sdr-daemon.log.prev
     /vendor/s2_sdr_daemon --daemon > $S/sdr-daemon.log 2>&1 < /dev/null &
     log "decoder started"
 fi

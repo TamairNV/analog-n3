@@ -128,17 +128,65 @@ static int click_med_width(const cvbs_t *d)
     } while (0)
 
 #if defined(__aarch64__)
+/* Input bytes -> sign-corrected levels, wrapped whites restored (see cvbs_unwrap_update): a sample far below the
+ * sync tip is read as + 256 only when its run touches bright picture at either end, so a
+ * real highlight past +127 is kept white while a noise excursion in a dark or mid area (a deep fade) stays a lone
+ * low spike for the click filter. */
+#ifndef FLAT_RUN
+#define FLAT_RUN 6
+#endif
+static int unwrap_in(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b2, int nin, float sg, float *x)
+{
+    for (int i = 0; i < n1; i++) x[i] = sg * (float)b1[i];
+    for (int i = n1; i < nin; i++) x[i] = sg * (float)b2[i - n1];
+    /* The hook's FM discriminator quantizes I/Q to 6 bits: when the carrier dips ~30 dB (frequency-selective
+     * multipath: at certain video levels, ~700 runs/s even on a strong bench link) both round to 0 and the output
+     * is exactly 0 for 1..50 us: flat mid-grey streaks in the picture (flight DVR). A run of >= FLAT_RUN exact zeros
+     * is an erasure: bridge it linearly from its neighbours (a genuinely flat 0 area bridges to itself). */
+    int nflat = 0;
+    if (d->cfg.no_nzhide == 0) {
+        for (int i = 0; i < nin;) {
+            if (x[i] != 0.0f) { i++; continue; }
+            int e = i;
+            while (e < nin && x[e] == 0.0f) e++;
+            if (e - i >= FLAT_RUN) {
+                const float a = i > 0 ? x[i - 1] : (e < nin ? x[e] : 0.0f), b = e < nin ? x[e] : a;
+                const float st = (b - a) / (float)(e - i + 1);
+                for (int k = i; k < e; k++) x[k] = a + st * (float)(k - i + 1);
+                nflat += e - i;
+            }
+            i = e;
+        }
+    }
+    const float ut = d->uw_thr;
+    if (ut < -500.0f) return nflat;
+    const float bt = d->blank + 0.7f * (float)d->std->span_ratio * d->sync_h;
+    for (int i = 0; i < nin;) {                     /* runs below ut: unwrap if bright picture touches either end */
+        if (x[i] >= ut) { i++; continue; }
+        int e = i;
+        while (e < nin && x[e] < ut) e++;
+        if ((i > 0 && x[i - 1] > bt) || (e < nin && x[e] > bt))
+            for (int k = i; k < e; k++) x[k] += 256.0f;
+        i = e;
+    }
+    return nflat;
+}
+
 /* cvbs_line_load's input stage in half precision (cfg.fp16): clamp, FM click removal (or a median of mk samples)
  * and the 8-tap interpolation, 8 output pixels per pass (one 8-lane multiply each, then a pairwise-add tree).
  * Returns the click count (always the lone-click test, so the click rate does not depend on the filter). */
 __attribute__((target("fullfp16,neon")))
 static int load_px_f16(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b2, int nin, float lo, float hi, float sg,
-                       float spk, float agree, uint64_t P, uint64_t Q, cvbs_scr_t *sc, float *px, int mk)
+                       float spk, float agree, uint64_t P, uint64_t Q, cvbs_scr_t *sc, float *px, int mk, int *nflat)
 {
     _Float16 *x = (_Float16 *)sc->hraw, *x2 = (_Float16 *)sc->hraw2;
     const _Float16 hlo = (_Float16)lo, hhi = (_Float16)hi, hsg = (_Float16)sg, hspk = (_Float16)spk, hag = (_Float16)agree;
-    for (int i = 0; i < n1; i++) { _Float16 t = hsg * (_Float16)b1[i]; x[i] = t < hlo ? hlo : (t > hhi ? hhi : t); }
-    for (int i = n1; i < nin; i++) { _Float16 t = hsg * (_Float16)b2[i - n1]; x[i] = t < hlo ? hlo : (t > hhi ? hhi : t); }
+    {
+        float *f = sc->raw;                                  /* sign + context unwrap in float, then half */
+        *nflat = unwrap_in(d, b1, n1, b2, nin, sg, f);
+        for (int i = 0; i < nin; i++) { _Float16 t = (_Float16)f[i]; x[i] = t < hlo ? hlo : (t > hhi ? hhi : t); }
+    }
+    (void)hsg;
     x2[0] = x[0];
     x2[nin - 1] = x[nin - 1];
     int nclk = 0;
@@ -191,6 +239,7 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
     if (a->lam == lam) return;
     a->lam = lam;
     a->ok = 0;
+    a->nflat = 0;
     const cvbs_std_t *S = d->std;
     const double pp = d->pp;
     const double pos0 = cvbs_gt(d, lam) + S->act_us0 * d->spu + (0.5 - PXO) * pp, pend = pos0 + (PX_N - 1) * pp;
@@ -214,13 +263,13 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
     const int mk = click_med_width(d);
 #if defined(__aarch64__)
     if (d->cfg.fp16)
-        a->nclk = load_px_f16(d, b1, n1, b2, nin, lo, hi, sg, spk, agree, P, Q, sc, px, mk);
+        a->nclk = load_px_f16(d, b1, n1, b2, nin, lo, hi, sg, spk, agree, P, Q, sc, px, mk, &a->nflat);
     else
 #endif
     {
         float *x = sc->raw, *x2 = sc->raw2;
-        for (int i = 0; i < n1; i++) x[i] = clampf(sg * (float)b1[i], lo, hi);
-        for (int i = n1; i < nin; i++) x[i] = clampf(sg * (float)b2[i - n1], lo, hi);
+        a->nflat = unwrap_in(d, b1, n1, b2, nin, sg, x);
+        for (int i = 0; i < nin; i++) x[i] = clampf(x[i], lo, hi);
         x2[0] = x[0];
         x2[nin - 1] = x[nin - 1];
         int nclk = 0;
@@ -417,6 +466,14 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
 #define RNAME render_f32
 #define RSUF _f32
 #define RATTR
+/* Cross-colour attenuation (2026-12-14, test_cvbs osd): 0.5 / 0.25 doubled the false colour on OSD glyph edges
+ * (0.045 vs 0.021) and kept no more real colour on bars or fine coloured texture than 0.8 / 0.15. */
+#ifndef XC_KM
+#define XC_KM 0.8f    /* chroma kept where the comb failed: 1 - XC_KM (cross-colour at glyph tops / bottoms) */
+#endif
+#ifndef XC_E0
+#define XC_E0 0.15f   /* luma step (fraction of the span over 4 px) above which chroma fades out (3x slope) */
+#endif
 #include "cvbs_render.inc"
 #undef CF
 #undef RNAME

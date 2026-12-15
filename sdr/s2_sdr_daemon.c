@@ -754,6 +754,13 @@ static u8  g_cvbs_mem[CVBS_STATE_BYTES] __attribute__((aligned(64)));
 #define g_cv ((cvbs_t *)g_cvbs_mem)
 static int g_cv_inited;
 static u32 g_cv_fs;
+/* RX bandwidth wish: 1 = 20 MHz (bw=5), 0 = 10 MHz. Default 20 since 2026-12-14: at 10 MHz the IF filter squashed
+ * the high FM deviations, so peak white reached only ~77 IRE (OSD white: 104 IRE at 20 MHz, same VTX) and walls
+ * went flat grey; the G3 also defaults to 20. The boot-default bars of t15 were the 7.68 MSPS rate bug (fixed:
+ * want_fs). analog.conf rx_bw=10|20, analog.cmd set-rxbw 10|20. */
+static volatile int g_rx_bw20 = 1;
+static int g_sharp_pct = 60;         /* analog.cmd set-sharp / analog.conf luma_sharp=: luma detail, see cvbs.h */
+static int g_nzhide = 1;   /* hide FM-snow bands from short deep fades (held / interpolated); "set-nzhide 0|1" */
 static int g_sat_pct = 60;            /* analog.cmd set-sat: colour saturation, % of the standard level */
 /* analog.cmd "set-clickmed off|3|5|auto [t3 t5]": decoder FM click filter (cvbs_cfg_t.click_med). Auto switches to
  * a median of 3 / 5 samples above t3 / t5 clicks per 10000 samples (weak signal: ~+2.5-3 dB offline). */
@@ -2160,6 +2167,11 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
                 int v = parse_dec(dv);
                 if (v >= 0 && v <= 3) __atomic_store_n(&g_deinterlace, v, __ATOMIC_RELAXED);
             }
+        } else if (starts_with(line, "rx_bw=")) {
+            g_rx_bw20 = (parse_dec(line + 6) == 10) ? 0 : 1;
+        } else if (starts_with(line, "luma_sharp=")) {
+            s32 sp = parse_dec(line + 11);
+            g_sharp_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
         } else if (starts_with(line, "color_sat=")) {
             s32 sp = parse_dec(line + 10);
             g_sat_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
@@ -2388,7 +2400,6 @@ static volatile u32 g_dcfit = 1u;  /* N3: on (640/640 clean strips measured with
  * again, because the N3 L1C takes a new bandwidth only at a tune. */
 #define FM_FLAG_WIDE20  32768u
 #define FM_FLAG_RING_LK 65536u   /* RXDFE ring in AP LK-SRAM 0x61100000 (512 KiB, 1 antenna) */
-static volatile int g_rx_bw20 = 0;      /* wish: 1 = 20 MHz. Live switch works (-52 dB, 640/640), but as the boot default the decoder ran at the wrong rate (diagonal sync bars, 2026-12-14): keep 10 MHz until fixed */
 static volatile int g_ring_lk = 1;      /* 1 = LK-SRAM ring (set-ringlk 0|1); default since 2026-12-12 */
 static int g_bw_applied = 4;            /* bandwidth code of the last setup (4 = 10 MHz, 5 = 20 MHz) */
 static u32 g_bw20_base = 0u;            /* asel base of the RXDFE pair that ticks at bw=5: 0 = 2/3, 2 = 0/1 */
@@ -3424,7 +3435,9 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.ntsc_vsign = g_ntsc_vflip ? 1 : -1;
     c.parfor     = g_par_ok ? parfor_dispatch : NULL;
     c.no_tnr     = 0;
+    c.no_nzhide  = g_nzhide ? 0 : 1;
     c.sat_pct    = g_sat_pct;
+    c.sharp_pct  = g_sharp_pct;
     c.fp16       = g_fp16_on && cpu_has_fp16();
     c.click_med  = g_click_med;
     c.cm_t3      = g_cm_t3;
@@ -3596,6 +3609,22 @@ static void demod_worker_main(void)
                 dp = buf_str(dp, " ms ahead, re-acquiring\n");
                 *dp = 0;
                 out_str(db);
+                {   /* which number jumped: grid origin/period, line counter, or the stream position */
+                    double gi[6];
+                    cvbs_grid_info(g_cv, gi);
+                    const cvbs_stats_t *ds = cvbs_stats(g_cv);
+                    char d2[200], *q = d2;
+                    q = buf_str(q, "[desync] wr "); q = buf_u64(q, wr);
+                    q = buf_str(q, " ga "); q = buf_u64(q, gi[0] > 0 ? (u64)gi[0] : 0ULL);
+                    q = buf_str(q, " gb*1000 "); q = buf_u64(q, gi[1] > 0 ? (u64)(gi[1] * 1000.0) : 0ULL);
+                    q = buf_str(q, " gl "); q = buf_u64(q, gi[2] > 0 ? (u64)gi[2] : 0ULL);
+                    q = buf_str(q, " lam0 "); q = buf_u64(q, gi[3] > 0 ? (u64)gi[3] : 0ULL);
+                    q = buf_str(q, " strip "); q = buf_u64(q, (u64)gi[4]);
+                    q = buf_str(q, " vsfix "); q = buf_u64(q, ds->vsync_fix);
+                    q = buf_str(q, " gridrej "); q = buf_u64(q, ds->grid_rej);
+                    q = buf_str(q, "\n"); *q = 0;
+                    out_str(d2);
+                }
                 cvbs_reset(g_cv);
                 field_rows = 0;
                 g_stage_open = 0;
@@ -4606,6 +4635,13 @@ int c_main(int argc, char **argv)
                             q = buf_str(q, " t5="); q = buf_u64(q, (u64)g_cm_t5);
                             q = buf_str(q, "\n"); *q = 0;
                             out_str(cb);
+                        } else if (starts_with(line, "set-sharp ")) {
+                            s32 sp = parse_dec(line + 10);
+                            g_sharp_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
+                            if (g_cv_inited) cvbs_set_sharp(g_cv, g_sharp_pct);
+                        } else if (starts_with(line, "set-nzhide ")) {
+                            g_nzhide = parse_dec(line + 11) ? 1 : 0;
+                            if (g_cv_inited) cvbs_set_nzhide(g_cv, g_nzhide);
                         } else if (starts_with(line, "set-sat ")) {
                             s32 sp = parse_dec(line + 8);
                             g_sat_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;

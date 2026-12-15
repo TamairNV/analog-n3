@@ -21,7 +21,7 @@ static void apply_cfg(cvbs_t *d, const cvbs_cfg_t *c)
 
 static void drop_lines(cvbs_t *d)
 {
-    for (int i = 0; i < NAL; i++) { d->al[i].lam = INT64_MIN; d->al[i].ok = 0; }
+    for (int i = 0; i < NAL; i++) { d->al[i].lam = INT64_MIN; d->al[i].ok = 0; d->lnz_lam[i] = INT64_MIN; }
 }
 
 void cvbs_reset(cvbs_t *d)
@@ -32,6 +32,8 @@ void cvbs_reset(cvbs_t *d)
     d->yh_ok[0] = d->yh_ok[1] = 0;
     d->eh_n = d->eh_w = 0;
     d->need = 0;
+    d->nz_n = 0;
+    cvbs_unwrap_update(d, 0);
     drop_lines(d);
     for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = d->held[y] = 0;
 }
@@ -93,6 +95,11 @@ uint64_t cvbs_need(const cvbs_t *d)
     return d->have_grid ? strip_need(d, d->strip) : d->need;
 }
 
+void cvbs_grid_info(const cvbs_t *d, double o[6])
+{
+    o[0] = d->ga; o[1] = d->gb; o[2] = (double)d->gl; o[3] = (double)d->lam0; o[4] = d->strip; o[5] = d->par;
+}
+
 static void field_advance(cvbs_t *d)
 {
     if (d->pushed) d->fb = d->spare;
@@ -147,7 +154,7 @@ static void load_slice(int i0, int i1, int sl, void *ctx)
 #define MEAS_MAX 128                 /* lines measured per strip (a strip + comb look-ahead + 10) */
 typedef struct {
     cvbs_t *d; const cvbs_view_t *v; int64_t lo;
-    double e[MEAS_MAX]; float tp[MEAS_MAX], bl[MEAS_MAX]; signed char st[MEAS_MAX];   /* -1 in a hole, 0, 1 found */
+    double e[MEAS_MAX]; float tp[MEAS_MAX], bl[MEAS_MAX], nz[MEAS_MAX]; signed char st[MEAS_MAX];   /* -1 in a hole, 0, 1 found */
 } meas_job_t;
 
 static void meas_slice(int i0, int i1, int sl, void *ctx)
@@ -156,10 +163,43 @@ static void meas_slice(int i0, int i1, int sl, void *ctx)
     cvbs_t *d = j->d;
     for (int i = i0; i < i1; i++) {
         double pred = cvbs_gt(d, j->lo + i);
-        if (cvbs_in_hole(j->v, pred - 2.0 * d->spu, pred + 10.0 * d->spu)) { j->st[i] = -1; continue; }
-        j->st[i] = (signed char)cvbs_measure(d, j->v, pred, 1.2 * d->spu, &j->e[i], &j->tp[i], &j->bl[i],
+        if (cvbs_in_hole(j->v, pred - 2.0 * d->spu, pred + 10.0 * d->spu)) { j->st[i] = -1; j->nz[i] = -1.0f; continue; }
+        j->st[i] = (signed char)cvbs_measure(d, j->v, pred, 1.2 * d->spu, &j->e[i], &j->tp[i], &j->bl[i], &j->nz[i],
                                              d->scr[sl & (NSL - 1)].raw);
     }
+}
+
+/* A short deep fade (multipath in flight: ~1-4 ms) turns a band of lines into FM snow at a strong average signal.
+ * Such a line's sync tip is noisy too: hide it (held / interpolated like a hole) when the tip noise there or on the
+ * next line (this line's end) is far above the link's typical noise and absolutely large. A uniformly weak link
+ * raises the typical level, so it keeps its (noisy) picture instead of freezing. */
+#ifndef NZ_ABS
+#define NZ_ABS 0.10f     /* x sync height */
+#endif
+#ifndef NZ_REL
+#define NZ_REL 3.0f      /* x typical */
+#endif
+#ifndef FLAT_HIDE
+#define FLAT_HIDE 320    /* bridged dead-zone samples (~31 us, half a line) above which the line is hidden instead (64: 4-5 % rows held) */
+#endif
+static float line_nz(const cvbs_t *d, int64_t lam)
+{
+    const int s = (int)(lam & (NAL - 1));
+    return d->lnz_lam[s] == lam ? d->lnz[s] : -1.0f;
+}
+static int noise_burst(const cvbs_t *d, int64_t lam)
+{
+    if (d->cfg.no_nzhide || d->nz_n < 100) return 0;
+    float n = line_nz(d, lam), n2 = line_nz(d, lam + 1);
+    if (n2 > n) n = n2;
+    const float thr_a = NZ_ABS * d->sync_h, thr_r = NZ_REL * d->nz_avg, thr = thr_a > thr_r ? thr_a : thr_r;
+    /* a fade spans many lines; a lone spike on one tip (impulse at a strong signal) is the click filter's job */
+    const int r = n > thr && (line_nz(d, lam - 1) > 0.5f * thr || line_nz(d, lam + 2) > 0.5f * thr);
+#ifdef NZ_DEBUG
+    if (r) fprintf(stderr, "nz lam %lld row %lld n %.3f n0 %.3f n1 %.3f avg %.3f sh %.2f\n", (long long)lam, (long long)(lam - d->lam0),
+                   n, line_nz(d, lam), line_nz(d, lam + 1), d->nz_avg, d->sync_h);
+#endif
+    return r;
 }
 
 static void render_slice(int i0, int i1, int sl, void *ctx)
@@ -170,7 +210,7 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
         int r = j->r0 + i;
         int64_t lam = row_lam(d, r);
         const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
-        if (a->lam == lam && a->ok) {
+        if (a->lam == lam && a->ok && !noise_burst(d, lam) && (d->cfg.no_nzhide || a->nflat < FLAT_HIDE)) {
             const int p = d->par & 1;
             cvbs_line_render(d, lam, &d->rowc[r], &d->scr[sl & (NSL - 1)], d->fb + r * CVBS_W,
                              d->cfg.no_tnr ? 0 : d->yh[p] + r * CVBS_W, d->yh_ok[p]);
@@ -190,12 +230,35 @@ static void run_slices(cvbs_t *d, int n, cvbs_slice_fn fn, void *ctx)
 
 static int acquire(cvbs_t *d, const cvbs_view_t *v)
 {
-    if (!cvbs_acquire(d, v)) return 0;
+    /* cvbs_acquire writes the grid (origin at line 0 of the NEW stretch), levels and standard before it can
+     * still fail (no V-sync in the stretch). Re-locking from a lock (slip path) then kept the old field origin
+     * lam0 with the new grid: the decoder asked for samples (time since the lock) ahead, e.g. "[desync] wanted
+     * samples 33670 ms ahead" with gl 0 / lam0 530060 (2026-12-15), and every earlier 7..665 s desync. So a
+     * failed attempt restores what it changed. */
+    const int had = d->have_grid;
+    const double ga = d->ga, gb = d->gb;
+    const int64_t gl = d->gl, lam_meas = d->lam_meas;
+    const int eh_n = d->eh_n, eh_w = d->eh_w;
+    const float tip = d->tip, blank = d->blank, sync_h = d->sync_h;
+    const cvbs_std_t *std = d->std;
+    if (had) { m_copy(d->eh_lam_s, d->eh_lam, sizeof d->eh_lam); m_copy(d->eh_t_s, d->eh_t, sizeof d->eh_t); }
+    if (!cvbs_acquire(d, v)) {
+        if (had) {
+            if (d->std != std) cvbs_set_std(d, std);
+            d->ga = ga; d->gb = gb; d->gl = gl; d->lam_meas = lam_meas;
+            d->eh_n = eh_n; d->eh_w = eh_w;
+            m_copy(d->eh_lam, d->eh_lam_s, sizeof d->eh_lam); m_copy(d->eh_t, d->eh_t_s, sizeof d->eh_t);
+            d->tip = tip; d->blank = blank; d->sync_h = sync_h;
+        }
+        cvbs_unwrap_update(d, had);
+        return 0;
+    }
     drop_lines(d);
     for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = 0;
     d->vs_done = 1;                  /* acquisition just measured this field's V-sync */
     d->adv_pending = d->pushed = 0;
     d->st.reacq++;
+    cvbs_unwrap_update(d, 1);
     return 1;
 }
 
@@ -278,6 +341,13 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     run_slices(d, (int)(hi - lo + 1), meas_slice, &mj);    /* measure in parallel, feed the grid in order */
     for (int64_t lam = lo; lam <= hi; lam++) {
         const int i = (int)(lam - lo);
+        if (mj.nz[i] >= 0.0f) {
+            d->lnz[lam & (NAL - 1)] = mj.nz[i];
+            d->lnz_lam[lam & (NAL - 1)] = lam;
+            const float cap = d->nz_n ? 2.0f * d->nz_avg : mj.nz[i];
+            if (d->nz_n < 100) d->nz_n++;
+            d->nz_avg += ((mj.nz[i] < cap ? mj.nz[i] : cap) - d->nz_avg) / (float)d->nz_n;   /* mean, then EMA 1 % */
+        }
         if (mj.st[i] < 0) continue;
         tried++;
         if (!mj.st[i]) continue;
@@ -304,6 +374,22 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         d->tip = 0.8f * d->tip + 0.2f * mt;
         d->blank = 0.8f * d->blank + 0.2f * mb;
         d->sync_h = d->blank - d->tip;
+        /* The sync height is set by the transmitter's FM deviation, not the scene: learn it over ~4 s of clean
+         * strips and keep the fast estimate within +-10 % of it, so a few noisy strips in a fade cannot shrink
+         * the white span (blown highlights) or grow it (dull picture). As the G3 decoder's sync_h_long. */
+        if (found * 10 >= tried * 9) {
+            const float sh = mb - mt;
+            if (sh > 0.0f) {
+                if (d->sh_long_n < 1024) d->sh_long_n++;
+                d->sh_long += (sh - d->sh_long) / (float)d->sh_long_n;
+            }
+        }
+        if (d->sh_long_n >= 128) {
+            const float lo = 0.9f * d->sh_long, hi = 1.1f * d->sh_long;
+            const float sh = d->sync_h < lo ? lo : d->sync_h > hi ? hi : d->sync_h;
+            if (sh != d->sync_h) { d->tip = d->blank - sh; d->sync_h = sh; }
+        }
+        cvbs_unwrap_update(d, 1);
     }
     o->err = CVBS_OK;
     if (tried >= 8) {
@@ -341,4 +427,33 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     d->st.strips++;
     d->strip = k + 1;
     if (d->strip == CVBS_STRIPS) close_field(d, o), o->rows_from = r0;
+}
+
+/* The FM stream is int8 = +-pi per sample, and the VTX's sync tip sits ~45 codes above -128 while 100 IRE white is
+ * only ~37 below +127 (N3 bench 2026-12-15: tip -83, blank -34, white +90). A bright camera (ceiling lights, white
+ * floor) goes past +127 and wraps to the bottom: those areas broke into zigzag garbage (flight DVR). Nothing real
+ * lies far below the sync tip, so while locked, picture samples there that touch bright picture are read as wrapped
+ * whites (+256, unwrap_in in cvbs_line.c): ~155 IRE of headroom (test_cvbs bright: garbage 80 % -> 0..4 %).
+ * Unlocked, and for sync / V-sync, the raw values are used. */
+#ifndef UW_K
+#define UW_K 0.25f     /* unwrap below tip - UW_K x sync height (at least UW_MIN codes); test_cvbs bright: 0.45 left 15-22 % garbage at 125-155 IRE, 0.25 none */
+#endif
+#ifndef UW_MIN
+#define UW_MIN 10.0f
+#endif
+void cvbs_unwrap_update(cvbs_t *d, int on)
+{
+    float thr = -1000.0f;
+    if (on && d->sync_h > 4.0f) {
+        const float m = UW_K * d->sync_h > UW_MIN ? UW_K * d->sync_h : UW_MIN;
+        thr = d->tip - m;
+    }
+    d->uw_thr = thr;
+}
+
+void cvbs_set_nzhide(cvbs_t *d, int on) { d->cfg.no_nzhide = on ? 0 : 1; }
+
+void cvbs_set_sharp(cvbs_t *d, int pct)
+{
+    d->cfg.sharp_pct = pct < 0 ? 0 : pct > 200 ? 200 : pct;
 }
