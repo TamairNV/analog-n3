@@ -134,7 +134,7 @@ async function pushEntries(
   total: number,
   onProgress: (p: FlashProgress) => void
 ): Promise<string[]> {
-  await t.sh(`mkdir -p ${ODJI_DIR} ${STAGE_DIR}`);
+  await t.sh(`mkdir -p ${ODJI_DIR} ${ODJI_DIR}/mods ${STAGE_DIR}`);
   const log: string[] = [];
 
   for (let i = 0; i < entries.length; i++) {
@@ -181,6 +181,7 @@ export async function flashToRam(
   const vendorCmd = [
     "mount -o remount,rw /vendor",
     `cp ${STAGE_DIR}/s2_sdr_daemon /vendor/s2_sdr_daemon && chmod 755 /vendor/s2_sdr_daemon`,
+    `cp ${ODJI_DIR}/mods/mod_analog_menu.so /vendor/mod_analog_menu.so && chmod 644 /vendor/mod_analog_menu.so`,
     "mount -o remount,ro /vendor",
     "/vendor/s2_sdr_daemon --daemon > /data/local/tmp/odji/sdr-daemon.log 2>&1 < /dev/null &",
   ].join(" && ");
@@ -237,6 +238,7 @@ export async function flashPermanent(
   const vendorSteps = [
     "mount -o remount,rw /vendor",
     `cp ${STAGE_DIR}/s2_sdr_daemon /vendor/s2_sdr_daemon && chmod 755 /vendor/s2_sdr_daemon`,
+    `cp ${ODJI_DIR}/mods/mod_analog_menu.so /vendor/mod_analog_menu.so && chmod 644 /vendor/mod_analog_menu.so`,
     `cp ${STAGE_DIR}/b.so /vendor/b.so && chmod 755 /vendor/b.so`,
     `cp ${STAGE_DIR}/odji_boot.sh /vendor/odji_boot.sh && chmod 755 /vendor/odji_boot.sh`,
     ...(patchedGps
