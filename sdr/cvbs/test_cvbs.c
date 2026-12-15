@@ -20,6 +20,7 @@ typedef struct {
     double hole_every_ms;          /* 0 = no holes */
     int    picture;                /* 0 bars/gradient/step, 1 moving bar */
     double long_hole_at_ms, long_hole_ms;   /* one long gap (radio or USB outage), 0 = none */
+    double fade_every_ms, fade_ms, fade_cnr;   /* short deep fades (multipath in flight), 0 = none */
 } gen_t;
 
 static const float BARS[8][3] = { {.75f,.75f,.75f}, {.75f,.75f,0}, {0,.75f,.75f}, {0,.75f,0},
@@ -139,12 +140,17 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
     for (long k = 0; k < n; k++) {
         double code = blank + gain * level(g, 3e-3 + k / g->fs);
         if (sig_n > 0.0) {
+            double sn = sig_n;
+            if (g->fade_every_ms > 0) {
+                double tf = fmod(k / g->fs * 1e3 + 11.0, g->fade_every_ms);
+                if (tf < g->fade_ms) sn = pow(10.0, -g->fade_cnr / 20.0) / sqrt(2.0);
+            }
             phase += M_PI * code / 127.0;
             double gn1, gn2;
             seed = seed * 1103515245u + 12345u; double r1 = ((seed >> 8) & 0xffffff) / 16777216.0 + 1e-9;
             seed = seed * 1103515245u + 12345u; double r2 = ((seed >> 8) & 0xffffff) / 16777216.0;
             gn1 = sqrt(-2 * log(r1)) * cos(2 * M_PI * r2); gn2 = sqrt(-2 * log(r1)) * sin(2 * M_PI * r2);
-            double i = cos(phase) + sig_n * gn1, q = sin(phase) + sig_n * gn2;
+            double i = cos(phase) + sn * gn1, q = sin(phase) + sn * gn2;
             code = atan2(q * pi_ - i * pq_, i * pi_ + q * pq_) * 127.0 / M_PI;
             pi_ = i; pq_ = q;
         }
@@ -205,6 +211,24 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
 /* ---------------------------------------------------------------- checks on each field */
 
 typedef struct { const gen_t *g; int checked; double bar_err, grad_err, step_x; int nstep; double cgain, chue; int nc; double js, jss; int jn, jtorn; double gs, gss; int gn; double osd_c; int osd_n; double tex_c; int tex_n; } chk_t;
+
+typedef struct { uint8_t (*ref)[640 * 300]; int mode; double snow, err; long n; } fade_ctx_t;
+static void fade_cb(const cvbs_t *d, int idx, void *ctx)
+{
+    fade_ctx_t *f = (fade_ctx_t *)ctx;
+    if (idx < 6) return;
+    int rows, par;
+    const uint32_t *fb = cvbs_field(d, &rows, &par);
+    if (rows > 300) rows = 300;
+    for (int y = 4; y < rows - 4; y++)
+        for (int x = 16; x < 624; x++) {
+            uint32_t p = fb[y * 640 + x];
+            int Y = (int)(0.299 * (p >> 16 & 255) + 0.587 * (p >> 8 & 255) + 0.114 * (p & 255));
+            if (f->mode == 0) { f->ref[par & 1][y * 640 + x] = (uint8_t)Y; continue; }
+            int e = abs(Y - f->ref[par & 1][y * 640 + x]);
+            f->snow += e > 40; f->err += e; f->n++;
+        }
+}
 
 static void px(uint32_t p, float *r, float *gg, float *b) { *r = (p >> 16 & 255) / 255.0f; *gg = (p >> 8 & 255) / 255.0f; *b = (p & 255) / 255.0f; }
 
@@ -376,6 +400,22 @@ int main(int argc, char **argv)
             double gm = c.gn ? c.gs / c.gn : 0, gsd = c.gn ? sqrt(c.gss / c.gn - gm * gm) : 0;
             printf("CNR %4.1f dB  fields %2d conc %5.1f%%  step rms %5.2f px  grid rms %5.2f px (%d)\n",
                    cn[i], r.fields, 100 * r.conc, sd, gsd * 640.0 / (52.6e-6 * g.fs), c.gn);
+        }
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "fade")) {            /* snow from short deep fades vs a clean decode */
+        static uint8_t ref[2][640 * 300];
+        static fade_ctx_t fc;
+        gen_t g0 = { &CVBS_STD_NTSC_M, 10.24e6, 0, 0.6, 0, 0 };
+        fc.ref = ref; fc.mode = 0;
+        run(&g0, (long)(0.25 * 10.24e6), fade_cb, &fc);
+        const double fl[][3] = { { 0, 0, 0 }, { 40, 2, 4 }, { 40, 3, 2 }, { 25, 4, 0.5 }, { 60, 1.5, 3 } };
+        for (int i = 0; i < 5; i++) {
+            gen_t g = { &CVBS_STD_NTSC_M, 10.24e6, 22, 0.6, 0, 0, 0, 0, fl[i][0], fl[i][1], fl[i][2] };
+            fc.mode = 1; fc.snow = 0; fc.err = 0; fc.n = 0;
+            run_t r = run(&g, (long)(0.6 * 10.24e6), fade_cb, &fc);
+            printf("fade every %2.0f ms for %.1f ms at %3.1f dB: fields %2d conc %5.1f%%  snow px %6.3f%%  mean err %5.2f\n",
+                   fl[i][0], fl[i][1], fl[i][2], r.fields, 100 * r.conc, fc.n ? 100.0 * fc.snow / fc.n : 0, fc.n ? fc.err / fc.n : 0);
         }
         return 0;
     }

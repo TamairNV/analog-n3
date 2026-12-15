@@ -21,7 +21,7 @@ static void apply_cfg(cvbs_t *d, const cvbs_cfg_t *c)
 
 static void drop_lines(cvbs_t *d)
 {
-    for (int i = 0; i < NAL; i++) { d->al[i].lam = INT64_MIN; d->al[i].ok = 0; }
+    for (int i = 0; i < NAL; i++) { d->al[i].lam = INT64_MIN; d->al[i].ok = 0; d->lnz_lam[i] = INT64_MIN; }
 }
 
 void cvbs_reset(cvbs_t *d)
@@ -32,6 +32,7 @@ void cvbs_reset(cvbs_t *d)
     d->yh_ok[0] = d->yh_ok[1] = 0;
     d->eh_n = d->eh_w = 0;
     d->need = 0;
+    d->nz_n = 0;
     drop_lines(d);
     for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = d->held[y] = 0;
 }
@@ -93,6 +94,11 @@ uint64_t cvbs_need(const cvbs_t *d)
     return d->have_grid ? strip_need(d, d->strip) : d->need;
 }
 
+void cvbs_grid_info(const cvbs_t *d, double o[6])
+{
+    o[0] = d->ga; o[1] = d->gb; o[2] = (double)d->gl; o[3] = (double)d->lam0; o[4] = d->strip; o[5] = d->par;
+}
+
 static void field_advance(cvbs_t *d)
 {
     if (d->pushed) d->fb = d->spare;
@@ -147,7 +153,7 @@ static void load_slice(int i0, int i1, int sl, void *ctx)
 #define MEAS_MAX 128                 /* lines measured per strip (a strip + comb look-ahead + 10) */
 typedef struct {
     cvbs_t *d; const cvbs_view_t *v; int64_t lo;
-    double e[MEAS_MAX]; float tp[MEAS_MAX], bl[MEAS_MAX]; signed char st[MEAS_MAX];   /* -1 in a hole, 0, 1 found */
+    double e[MEAS_MAX]; float tp[MEAS_MAX], bl[MEAS_MAX], nz[MEAS_MAX]; signed char st[MEAS_MAX];   /* -1 in a hole, 0, 1 found */
 } meas_job_t;
 
 static void meas_slice(int i0, int i1, int sl, void *ctx)
@@ -156,10 +162,40 @@ static void meas_slice(int i0, int i1, int sl, void *ctx)
     cvbs_t *d = j->d;
     for (int i = i0; i < i1; i++) {
         double pred = cvbs_gt(d, j->lo + i);
-        if (cvbs_in_hole(j->v, pred - 2.0 * d->spu, pred + 10.0 * d->spu)) { j->st[i] = -1; continue; }
-        j->st[i] = (signed char)cvbs_measure(d, j->v, pred, 1.2 * d->spu, &j->e[i], &j->tp[i], &j->bl[i],
+        if (cvbs_in_hole(j->v, pred - 2.0 * d->spu, pred + 10.0 * d->spu)) { j->st[i] = -1; j->nz[i] = -1.0f; continue; }
+        j->st[i] = (signed char)cvbs_measure(d, j->v, pred, 1.2 * d->spu, &j->e[i], &j->tp[i], &j->bl[i], &j->nz[i],
                                              d->scr[sl & (NSL - 1)].raw);
     }
+}
+
+/* A short deep fade (multipath in flight: ~1-4 ms) turns a band of lines into FM snow at a strong average signal.
+ * Such a line's sync tip is noisy too: hide it (held / interpolated like a hole) when the tip noise there or on the
+ * next line (this line's end) is far above the link's typical noise and absolutely large. A uniformly weak link
+ * raises the typical level, so it keeps its (noisy) picture instead of freezing. */
+#ifndef NZ_ABS
+#define NZ_ABS 0.10f     /* x sync height */
+#endif
+#ifndef NZ_REL
+#define NZ_REL 3.0f      /* x typical */
+#endif
+static float line_nz(const cvbs_t *d, int64_t lam)
+{
+    const int s = (int)(lam & (NAL - 1));
+    return d->lnz_lam[s] == lam ? d->lnz[s] : -1.0f;
+}
+static int noise_burst(const cvbs_t *d, int64_t lam)
+{
+    if (d->cfg.no_nzhide || d->nz_n < 100) return 0;
+    float n = line_nz(d, lam), n2 = line_nz(d, lam + 1);
+    if (n2 > n) n = n2;
+    const float thr_a = NZ_ABS * d->sync_h, thr_r = NZ_REL * d->nz_avg, thr = thr_a > thr_r ? thr_a : thr_r;
+    /* a fade spans many lines; a lone spike on one tip (impulse at a strong signal) is the click filter's job */
+    const int r = n > thr && (line_nz(d, lam - 1) > 0.5f * thr || line_nz(d, lam + 2) > 0.5f * thr);
+#ifdef NZ_DEBUG
+    if (r) fprintf(stderr, "nz lam %lld row %lld n %.3f n0 %.3f n1 %.3f avg %.3f sh %.2f\n", (long long)lam, (long long)(lam - d->lam0),
+                   n, line_nz(d, lam), line_nz(d, lam + 1), d->nz_avg, d->sync_h);
+#endif
+    return r;
 }
 
 static void render_slice(int i0, int i1, int sl, void *ctx)
@@ -170,7 +206,7 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
         int r = j->r0 + i;
         int64_t lam = row_lam(d, r);
         const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
-        if (a->lam == lam && a->ok) {
+        if (a->lam == lam && a->ok && !noise_burst(d, lam)) {
             const int p = d->par & 1;
             cvbs_line_render(d, lam, &d->rowc[r], &d->scr[sl & (NSL - 1)], d->fb + r * CVBS_W,
                              d->cfg.no_tnr ? 0 : d->yh[p] + r * CVBS_W, d->yh_ok[p]);
@@ -278,6 +314,13 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     run_slices(d, (int)(hi - lo + 1), meas_slice, &mj);    /* measure in parallel, feed the grid in order */
     for (int64_t lam = lo; lam <= hi; lam++) {
         const int i = (int)(lam - lo);
+        if (mj.nz[i] >= 0.0f) {
+            d->lnz[lam & (NAL - 1)] = mj.nz[i];
+            d->lnz_lam[lam & (NAL - 1)] = lam;
+            const float cap = d->nz_n ? 2.0f * d->nz_avg : mj.nz[i];
+            if (d->nz_n < 100) d->nz_n++;
+            d->nz_avg += ((mj.nz[i] < cap ? mj.nz[i] : cap) - d->nz_avg) / (float)d->nz_n;   /* mean, then EMA 1 % */
+        }
         if (mj.st[i] < 0) continue;
         tried++;
         if (!mj.st[i]) continue;
@@ -357,6 +400,8 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     d->strip = k + 1;
     if (d->strip == CVBS_STRIPS) close_field(d, o), o->rows_from = r0;
 }
+
+void cvbs_set_nzhide(cvbs_t *d, int on) { d->cfg.no_nzhide = on ? 0 : 1; }
 
 void cvbs_set_sharp(cvbs_t *d, int pct)
 {

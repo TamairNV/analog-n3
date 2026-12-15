@@ -71,8 +71,14 @@ void cvbs_grid_fit(cvbs_t *d)
         }
         if (n < 3) return;
         double den = n * sxx - sx * sx;
-        if (n >= 24 && xmin < -60.0 && den > 0.0) {
+        if (n >= 24 && xmin < -60.0 && den > 1e-6 * (double)n * n * 3600.0) {
+            /* the period moves < 1 % (crystals): clamp the slope BEFORE the offset is taken through the centroid,
+             * else a near-degenerate fit (huge c1) threw the offset seconds away ("[desync] decoder wanted samples
+             * 665629 ms ahead", ~1 per 40 min on a steady bench link and 2 in a 36 s flight, 2026-12-15) */
+            const double cmax = d->L_nom * 0.01;
             c1 = (n * sxy - sx * sy) / den;
+            if (c1 > cmax) c1 = cmax;
+            if (c1 < -cmax) c1 = -cmax;
             c0 = (sy - c1 * sx) / n;
         } else {
             c1 = 0.0;
@@ -83,6 +89,7 @@ void cvbs_grid_fit(cvbs_t *d)
         if (lim > 3.0) lim = 3.0;
     }
     double a = cvbs_gt(d, ln) + c0, b = d->gb + c1;
+    if (!(m_fabs(c0) < 0.25 * d->L_nom)) { d->st.grid_rej++; return; }   /* a real line never moves 1/4 line per strip (NaN too) */
     if (b < d->L_nom * 0.99) b = d->L_nom * 0.99;
     if (b > d->L_nom * 1.01) b = d->L_nom * 1.01;
     d->gl = ln;
@@ -95,14 +102,29 @@ void cvbs_grid_fit(cvbs_t *d)
 /* 50 % falling sync edge nearest to `pred` within +-win, with the line's tip and back-porch medians.
  * Returns 1 if found and the levels look like a sync pulse of the tracked height. */
 int cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank,
-                 float *x)
+                 float *nz, float *x)
 {
     const double spu = d->spu;
+    *nz = -1.0f;
     int64_t s0 = (int64_t)m_floor(pred - win) - 2;
     int n = (int)(2.0 * win + 9.0 * spu) + 6;
     if (n > LRAW) return 0;
     if (s0 < 0 || !avail(v, (double)s0, (double)(s0 + n)) || cvbs_in_hole(v, (double)s0, (double)(s0 + n))) return 0;
     for (int i = 0; i < n; i++) x[i] = cvbs_vget(d, v, (uint64_t)(s0 + i));
+    {   /* FM noise on this line: mean |step| along the predicted sync tip (flat in a clean signal, whatever the picture) */
+        const int ta = (int)(pred - (double)s0 + 1.0 * spu), tb = (int)(pred - (double)s0 + 3.8 * spu);
+        float s = 0.0f;
+        int k = 0;
+        for (int i = ta + 1; i < tb && i < n; i++) if (i > 0) { s += m_fabsf(x[i] - x[i - 1]); k++; }
+        *nz = k ? s / (float)k : -1.0f;
+#ifdef NZ_RAW
+        if (*nz > 20.0f) {
+            fprintf(stderr, "raw @%lld nz %.1f:", (long long)(s0 + ta), *nz);
+            for (int i = ta - 4; i < tb + 4 && i < n; i++) if (i >= 0) fprintf(stderr, " %d", (int)x[i]);
+            fprintf(stderr, "\n");
+        }
+#endif
+    }
 
     const float thr = d->tip + 0.5f * d->sync_h;
     const double c = pred - (double)s0;

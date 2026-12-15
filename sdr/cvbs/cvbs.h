@@ -67,6 +67,7 @@ typedef struct {
      *  3 / 5 = median of 3 / 5 samples instead, -1 = auto by the click rate (cm_t3 / cm_t5). */
     int      click_med;
     int      cm_t3, cm_t5;     /* auto thresholds: click rate x 10000 above which median 3 / median 5 is used */
+    int      no_nzhide;        /* 1: draw lines hit by a noise burst (deep fade) instead of hiding them */
 } cvbs_cfg_t;
 
 typedef struct {
@@ -78,6 +79,7 @@ typedef struct {
 
 typedef struct {               /* telemetry, cumulative */
     uint32_t fields, strips, rows_concealed, cuts, reacq, slips, weak, late, vsync_fix;
+    uint32_t grid_rej;   /* line-grid refits rejected as jumps (degenerate fit) */
     float    sync_h, blank, burst;
     float    click_rate;       /* fraction of samples that were FM clicks (EMA over fields) */
     double   line_len;
@@ -90,10 +92,13 @@ uint32_t cvbs_sizeof(void);
 void     cvbs_init(cvbs_t *d, const cvbs_cfg_t *cfg);
 /** Luma sharpness (cfg.sharp_pct), live. */
 void cvbs_set_sharp(cvbs_t *d, int pct);
+void cvbs_set_nzhide(cvbs_t *d, int on);
 void     cvbs_config(cvbs_t *d, const cvbs_cfg_t *cfg);
 void     cvbs_reset(cvbs_t *d);                         /* drop lock (retune, antenna, epoch restart) */
 
 uint64_t cvbs_need(const cvbs_t *d);
+/* grid state for diagnostics: [0] ga, [1] gb, [2] gl, [3] lam0, [4] strip, [5] par */
+void cvbs_grid_info(const cvbs_t *d, double o[6]);
 void     cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o);
 void     cvbs_close_field(cvbs_t *d, cvbs_out_t *o);    /* deadline: conceal the rest, close now */
 int      cvbs_fill_byte(const cvbs_t *d);                /* raw ring byte for blank (gap fill) */

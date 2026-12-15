@@ -85,6 +85,10 @@ struct cvbs {
     float   pal_pol;                 /* PAL V-switch polarity vs line number (EMA of +-1) */
 
     cvbs_aline_t al[NAL];
+    float   lnz[NAL]; int64_t lnz_lam[NAL];   /* per-line sync-tip noise (mean |diff|), by line index */
+    float   nz_avg;                          /* typical tip noise (spike-limited EMA) */
+    int     nz_n;                            /* lines in nz_avg (0 after a reset: no hiding until 128) */
+    uint32_t nz_hid;                          /* rows hidden as noise bursts (stats) */
     float   sinc[SP][ST];             /* input -> pixel grid: low-pass interpolator */
     uint16_t sinch[SP][ST];           /* the same in IEEE half precision (cfg.fp16 load path) */
     float   bp[3];                    /* chroma band-pass on the pixel grid: centre, +-1, +-2 */
@@ -126,7 +130,7 @@ int    cvbs_in_hole(const cvbs_view_t *v, double s, double e);
 double cvbs_gt(const cvbs_t *d, int64_t lam);
 void   cvbs_grid_add(cvbs_t *d, int64_t lam, double t);
 void   cvbs_grid_fit(cvbs_t *d);
-int    cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank,
+int    cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank, float *nz,
                     float *x);   /* x: LRAW scratch */
 int    cvbs_vsync(cvbs_t *d, const cvbs_view_t *v, int64_t lam0, int jlo, int jhi, int jexp, int64_t *lam0_new, int *par);
 int    cvbs_acquire(cvbs_t *d, const cvbs_view_t *v);
