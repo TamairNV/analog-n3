@@ -390,7 +390,15 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     }
     o->err = CVBS_OK;
     if (tried >= 8) {
-        if (found * 10 < tried * 4) { d->weak++; o->err = CVBS_E_WEAK; d->st.weak++; }
+        if (found * 10 < tried * 4) {
+            d->weak++; o->err = CVBS_E_WEAK; d->st.weak++;
+#ifdef SLIP_DEBUG
+            {   int nh = 0; for (int64_t lam = lo; lam <= hi; lam++) nh += mj.st[lam - lo] < 0;
+                float nzm = 0; int nzc = 0; for (int64_t lam = lo; lam <= hi; lam++) if (mj.nz[lam - lo] >= 0) { nzm += mj.nz[lam - lo]; nzc++; }
+                printf("WEAK strip %d lam %lld..%lld pos %.0f tried %d found %d holes %d weak %d nz %.1f (avg %.1f) tip %.1f blank %.1f gb %.3f\n",
+                        k, (long long)lo, (long long)hi, cvbs_gt(d, lo), tried, found, nh, d->weak, nzc ? nzm / nzc : -1, d->nz_avg, d->tip, d->blank, d->gb); }
+#endif
+        }
         else d->weak = 0;
         d->locked = d->weak == 0;
     } else if (tried < (r1 - r0) / 3) {
