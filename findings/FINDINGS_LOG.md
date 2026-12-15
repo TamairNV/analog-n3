@@ -4,6 +4,16 @@ Newest first. Status: ✅ live-verified on hardware · ⚠️ static / host-veri
 
 ---
 
+## 2026-12-15
+
+| Finding | Status | Source |
+|---|---|---|
+| **Root cause of the "seconds-ahead" desyncs (full-picture re-locks):** `cvbs_acquire` writes grid, levels and standard before it can still fail (no V-sync in the stretch). A failed re-lock from a lock left the new grid with the old field origin, so the decoder asked for samples tens of seconds ahead. A failed attempt now restores what it changed. Weak antenna (ANT3, about −84 dBm): before the fix, a desync within 40 s; after, 9 min with 0 desyncs. | ✅ live | `sdr/cvbs/cvbs.c` `acquire()` (775e2c5) |
+| **N3 FM levels wrap:** int8 = ±π/sample at 10.24 MSPS gives tip −83, blank −34, 100 IRE white about +90. Bright camera content passes +127 and wraps to the bottom, giving zigzag garbage and magenta blotches in bright areas (flight DVR). Locked picture samples far below the tip that touch bright picture are unwrapped (+256). `test_cvbs bright`: garbage 80 % → 0–4 %. | ✅ host + DVR | `cvbs_unwrap_update`, `unwrap_in` (0a1a47d) |
+| **Demod dead zone:** the hook's 6-bit I/Q atan2 outputs exactly 0 when the carrier dips about 30 dB. Bench capture: about 700 runs/s strong, 2000–2800/s weak; runs are 1–56 µs and show as flat grey streaks. Runs of ≥ 6 zeros are bridged; a line with more than 320 bridged samples is hidden instead. | ✅ host | `unwrap_in` (901f579) |
+| **Fade-burst hiding:** sync-tip roughness (mean abs first difference) flags fs/3 noise bursts; runs of noisy lines are replaced by the previous field. `test_cvbs fade` snow: 3.6 → 1.1 %, 5.6 → 1.2 %, 13 → 5.5 %. | ✅ host + live | `noise_burst` (f44f57a), `set-nzhide 0\|1` |
+| **N3 bandwidth / antennas:** 10 MHz RX bandwidth produced about 10× more fs/3 bursts than 20 MHz (kept at 20 MHz). ANT3 is about 19 dB below ANT2 on the bench. `set-antenna dual` does not engage on fw 0900. | ✅ live | n3-support bench notes |
+
 ## 2026-12-07
 
 | Finding | Status | Source |
