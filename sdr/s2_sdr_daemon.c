@@ -878,6 +878,18 @@ static struct {
 
 static sdr_shm3_t *g_shm = NULL;
 static u32 g_shm_gen = 0u;           /* field id written into slot.gen (never 0) */
+/* The demod and UI never store into the shm file itself: it is an ext4 MAP_SHARED file (tmpfs is closed to
+ * our SELinux context on N3 0900), and after each writeback the first store to a page takes page_mkwrite,
+ * which can sleep 0.3-0.5 s on the jbd2 journal (t44 soak: prev_ren_ms = whole [gap], nvcsw=1). They write
+ * this identical, locked, anonymous shadow; present_worker_main copies the newest rows/frame into the file.
+ * A slow store then only delays presentation and the decode keeps its timing. */
+static sdr_shm3_t g_sh_store __attribute__((aligned(4096)));
+static sdr_shm3_t *const g_sh = &g_sh_store;
+static u32 g_sh_gen = 0u;
+static volatile u32 g_present_seq = 0u, g_present_busy = 0u, g_present_closing = 1u, g_shm_epoch = 0u;
+static volatile u64 g_present_max_us = 0ULL;   /* longest copy+publish since the last [mem] line */
+static volatile u32 g_present_skips = 0u;      /* finished frames never copied (newer one already waiting) */
+static void present_kick(void);
 static volatile s32 g_scale_native = 0; /* 0 = FULL 1080 (smooth NEON 2.25x), 1 = NATIVE 2X (NTSC 1280x960 crisp) */
 static u32 g_field_seq = 0u;         /* strip-path field counter: staged SHM rows belong to one field */
 static int g_on_time_ref = 0;        /* committed field ended on natural schedule */
@@ -923,6 +935,19 @@ static int shm_ensure_mapped(void)
     }
     for (u32 i = 0u; i < SHM3_OVL_W * SHM3_OVL_H; i++) g_shm->ovl[i] = 0u;
     __atomic_store_n(&g_shm->magic, SDR_SHM3_MAGIC, __ATOMIC_RELEASE);
+    {   /* shadow: same slot bookkeeping; the present thread starts from its current commit */
+        static int sh_init = 0;
+        if (!sh_init) {
+            sh_init = 1;
+            g_sh->nslots = SHM3_NSLOTS; g_sh->max_w = SHM3_MAX_W; g_sh->max_h = SHM3_MAX_H;
+            g_sh->active_slot = 0u; g_sh->build_slot = 1u;
+            for (u32 i = 0u; i < SHM3_NSLOTS; i++) { g_sh->slot[i].gen = 0u; g_sh->slot[i].rows_ready = 0u; g_sh->slot[i].h = 0u; }
+            s64 lr = sc6(SYS_mlock, (u64)g_sh, sizeof(sdr_shm3_t), 0, 0, 0, 0);
+            if (lr != 0) out_str("[mem] mlock(shadow) failed\n");
+        }
+        __atomic_fetch_add(&g_shm_epoch, 1u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_present_closing, 0u, __ATOMIC_SEQ_CST);
+    }
     /* Tiny 64-byte sentinel for analog_menu's am_live_analog_active() & switch-aircraft check */
     struct sdr_canvas_hdr sentinel;
     mset(&sentinel, 0, sizeof(sentinel));
@@ -945,6 +970,19 @@ static void shm_wake(void)
 
 static void shm_close_digital(void)
 {
+    __atomic_store_n(&g_present_closing, 1u, __ATOMIC_SEQ_CST);
+    int busy = 1;
+    for (int i = 0; i < 3000; i++) {   /* a store stuck in page_mkwrite can take ~0.5 s */
+        if (!__atomic_load_n(&g_present_busy, __ATOMIC_SEQ_CST)) { busy = 0; break; }
+        sleep_ms(1);
+    }
+    if (busy && g_shm) {   /* never unmap under the present thread: leak the mapping instead */
+        out_str("[present] still busy at digital switch: shm left mapped\n");
+        g_shm->mode = 0u;
+        __atomic_store_n(&g_shm->commit_seq, g_shm->commit_seq + 1u, __ATOMIC_RELEASE);
+        shm_wake();
+        g_shm = NULL;
+    }
     if (g_shm) {
         g_shm->mode = 0u;
         __atomic_store_n(&g_shm->commit_seq, g_shm->commit_seq + 1u, __ATOMIC_RELEASE);
@@ -958,11 +996,12 @@ static void shm_close_digital(void)
 
 /* Start a new frame in the build slot (two commits old): zero gen while geometry changes so a
  * reader never pairs a new gen with old dimensions/format, then publish the new gen. */
-static u32 shm3_begin(u32 w, u32 h, u32 frame_h, u32 fmt)
+static u32 shm3_begin(sdr_shm3_t *m, u32 w, u32 h, u32 frame_h, u32 fmt)
 {
-    u32 s = sdr_shm3_next_slot(__atomic_load_n(&g_shm->active_slot, __ATOMIC_RELAXED));
-    sdr_shm3_slot_t *sl = &g_shm->slot[s];
-    if (++g_shm_gen == 0u) g_shm_gen = 1u;
+    u32 s = sdr_shm3_next_slot(__atomic_load_n(&m->active_slot, __ATOMIC_RELAXED));
+    sdr_shm3_slot_t *sl = &m->slot[s];
+    u32 *genp = (m == g_sh) ? &g_sh_gen : &g_shm_gen;   /* one counter per writer thread */
+    if (++*genp == 0u) *genp = 1u;
     __atomic_store_n(&sl->gen, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&sl->rows_ready, 0u, __ATOMIC_RELAXED);
     __asm__ volatile("dmb ish" ::: "memory");
@@ -972,23 +1011,24 @@ static u32 shm3_begin(u32 w, u32 h, u32 frame_h, u32 fmt)
     sl->frame_h  = frame_h;
     sl->fmt      = fmt;
     __asm__ volatile("dmb ish" ::: "memory");
-    __atomic_store_n(&sl->gen, g_shm_gen, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shm->build_slot, s, __ATOMIC_RELEASE);
+    __atomic_store_n(&sl->gen, *genp, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->build_slot, s, __ATOMIC_RELEASE);
     return s;
 }
 
 /* Publish stored rows [0..rows) of the build slot as final so sdr-view can pre-scale to back buffer. */
-static void shm3_stage(u32 s, u32 rows)
+static void shm3_stage(sdr_shm3_t *m, u32 s, u32 rows)
 {
-    sdr_shm3_slot_t *sl = &g_shm->slot[s];
+    sdr_shm3_slot_t *sl = &m->slot[s];
     sl->ts_us = now_us();
     __atomic_store_n(&sl->rows_ready, rows, __ATOMIC_RELEASE);
-    shm_wake();
+    if (m == g_sh) present_kick(); else shm_wake();
 }
 
-static void shm3_commit(u32 s, u32 mode, u32 freq_mhz, s32 sig_db, u32 ant_sel,
+static void shm3_commit(sdr_shm3_t *m, u32 s, u32 mode, u32 freq_mhz, s32 sig_db, u32 ant_sel,
                         u32 hsync_score, u32 flags, u32 hud_meta)
 {
+    sdr_shm3_t *g_shm = m;   /* shadows the global: the body below writes the target struct */
     sdr_shm3_slot_t *sl = &g_shm->slot[s];
     u64 t = now_us();
     sl->ts_us = t;
@@ -1006,16 +1046,16 @@ static void shm3_commit(u32 s, u32 mode, u32 freq_mhz, s32 sig_db, u32 ant_sel,
     __atomic_store_n(&sl->rows_ready, sl->h, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shm->active_slot, s, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shm->commit_seq, g_shm->commit_seq + 1u, __ATOMIC_RELEASE);
-    shm_wake();
+    if (m == g_sh) present_kick(); else shm_wake();
 }
 
 /* 640x360 UI screens (scan card): exact legacy 3x path on the presenter. */
 static u32 *shm_acquire_draw_buf(u32 *out_slot)
 {
     if (shm_ensure_mapped() == 0 && g_shm) {
-        u32 s = shm3_begin(SHM3_UI_W, SHM3_UI_H, SHM3_UI_H, SHM3_FMT_UI | SHM3_FMT_NEAREST);
+        u32 s = shm3_begin(g_sh, SHM3_UI_W, SHM3_UI_H, SHM3_UI_H, SHM3_FMT_UI | SHM3_FMT_NEAREST);
         if (out_slot) *out_slot = s;
-        return g_shm->pixels[s];
+        return g_sh->pixels[s];
     }
     if (out_slot) *out_slot = 0xffffffffu;
     return g_canvas.pixels;
@@ -1025,8 +1065,8 @@ static void shm_commit_draw_buf(u32 slot, u32 mode, u32 freq_mhz, s32 sig_db,
                                 u32 ant_sel, u32 hsync_score, u32 seq)
 {
     if (g_shm && slot < SHM3_NSLOTS) {
-        for (u32 i = 0u; i < SHM3_OVL_W * SHM3_OVL_H; i++) g_shm->ovl[i] = 0u;
-        shm3_commit(slot, mode, freq_mhz, sig_db, ant_sel, hsync_score, 0u, 0u);
+        for (u32 i = 0u; i < SHM3_OVL_W * SHM3_OVL_H; i++) g_sh->ovl[i] = 0u;
+        shm3_commit(g_sh, slot, mode, freq_mhz, sig_db, ant_sel, hsync_score, 0u, 0u);
         return;
     }
     g_canvas.hdr.magic       = SDR_CANVAS_MAGIC;
@@ -1235,7 +1275,7 @@ static void video_stage_rows(int field_rows_done)
         g_stage_open = 0;
     }
     if (!g_stage_open) {
-        g_stage_slot  = shm3_begin(CVBS_W, (u32)rows, (u32)frame_h, (u32)fmt);
+        g_stage_slot  = shm3_begin(g_sh, CVBS_W, (u32)rows, (u32)frame_h, (u32)fmt);
         g_stage_rows  = 0u;
         g_stage_total = (u32)rows;
         g_stage_fmt   = (u32)fmt;
@@ -1244,9 +1284,9 @@ static void video_stage_rows(int field_rows_done)
     }
     int ready = cvbs_native_rows_ready(g_cv, field_rows_done);
     if (ready > (int)g_stage_rows) {
-        cvbs_render_native_rows(g_cv, g_shm->pixels[g_stage_slot], (int)SHM3_MAX_W, (int)g_stage_rows, ready);
+        cvbs_render_native_rows(g_cv, g_sh->pixels[g_stage_slot], (int)SHM3_MAX_W, (int)g_stage_rows, ready);
         g_stage_rows = (u32)ready;
-        shm3_stage(g_stage_slot, g_stage_rows);
+        shm3_stage(g_sh, g_stage_slot, g_stage_rows);
     }
 }
 
@@ -1499,30 +1539,30 @@ static void render_live_video_band_body(u32 freq_mhz, const char *band_lbl, u32 
         if (rows > (int)SHM3_MAX_H) rows = (int)SHM3_MAX_H;
         if (!(g_stage_open && g_stage_vsc == g_field_seq &&
               g_stage_total == (u32)rows && g_stage_fmt == (u32)fmt)) {
-            g_stage_slot = shm3_begin(CVBS_W, (u32)rows, (u32)frame_h, (u32)fmt);
+            g_stage_slot = shm3_begin(g_sh, CVBS_W, (u32)rows, (u32)frame_h, (u32)fmt);
             g_stage_rows = 0u;
         }
         slot = g_stage_slot;
         if ((int)g_stage_rows < rows) {
-            cvbs_render_native_rows(g_cv, g_shm->pixels[slot], (int)SHM3_MAX_W, (int)g_stage_rows, rows);
+            cvbs_render_native_rows(g_cv, g_sh->pixels[slot], (int)SHM3_MAX_W, (int)g_stage_rows, rows);
         }
     } else {
         u32 fh = g_locked_ntsc ? 480u : 576u;
-        slot = shm3_begin(CVBS_W, fh, fh, 0u);
-        draw_static_rows(g_shm->pixels[slot], SHM3_MAX_W, CVBS_W, 0u, CVBS_W, 0u, fh,
+        slot = shm3_begin(g_sh, CVBS_W, fh, fh, 0u);
+        draw_static_rows(g_sh->pixels[slot], SHM3_MAX_W, CVBS_W, 0u, CVBS_W, 0u, fh,
                          seq, bb, nbytes);
     }
     g_stage_open = 0;
 
     {
-        u32 *ovl = g_shm->ovl;
+        u32 *ovl = g_sh->ovl;
         for (u32 i = 0u; i < SHM3_OVL_W * SHM3_OVL_H; i++) ovl[i] = 0u;
         if (show_banner || rec_pill) {
             draw_osd_640(ovl, cvbs_ok, band_lbl, ch_num, freq_mhz, sig_db, ant_sel,
                          show_banner, rec_pill, dvr_sec);
         }
     }
-    shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta);
+    shm3_commit(g_sh, slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta);
     dvr_submit_video(cvbs_ok, bb, nbytes, seq, band_lbl, ch_num, freq_mhz, sig_db, ant_sel,
                      show_banner, rec_pill, dvr_sec);
 }
@@ -1733,6 +1773,90 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     sc6(SYS_futex, (u64)&g_aux_seq, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
 }
 
+static void present_kick(void)
+{
+    __atomic_fetch_add(&g_present_seq, 1u, __ATOMIC_RELEASE);
+    sc6(SYS_futex, (u64)&g_present_seq, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
+}
+static void present_copy_rows(sdr_shm3_t *m, u32 dslot, u32 sslot, u32 w, u32 r0, u32 r1)
+{
+    for (u32 r = r0; r < r1; r++) {
+        u64 *d = (u64 *)(m->pixels[dslot] + r * SHM3_MAX_W);
+        const u64 *src = (const u64 *)(g_sh->pixels[sslot] + r * SHM3_MAX_W);
+        for (u32 x = 0; x < w / 2u; x++) d[x] = src[x];
+        if (w & 1u) m->pixels[dslot][r * SHM3_MAX_W + w - 1u] = g_sh->pixels[sslot][r * SHM3_MAX_W + w - 1u];
+    }
+}
+static u8 g_present_stack[32768u] __attribute__((aligned(16)));
+static void present_worker_main(void)
+{
+    set_rt_fifo(1);   /* below the demod (2) and main (3): it only copies, and it may sleep in page_mkwrite */
+    u32 epoch_seen = 0xffffffffu, cur_gen = 0u, cur_dslot = 0u, copied = 0u, last_cs = 0u, done_gen = 0u;
+    for (;;) {
+        u32 seq = __atomic_load_n(&g_present_seq, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_present_busy, 1u, __ATOMIC_SEQ_CST);
+        sdr_shm3_t *m = __atomic_load_n(&g_present_closing, __ATOMIC_SEQ_CST) ? (sdr_shm3_t *)0 : g_shm;
+        if (m) {
+            u64 t0 = now_us();
+            u32 ep = __atomic_load_n(&g_shm_epoch, __ATOMIC_ACQUIRE);
+            if (ep != epoch_seen) {
+                epoch_seen = ep; cur_gen = 0u; copied = 0u; done_gen = 0u;
+                last_cs = __atomic_load_n(&g_sh->commit_seq, __ATOMIC_ACQUIRE);
+            }
+            /* 1. newest finished frame (skipping any older ones a stall left behind) */
+            u32 cs = __atomic_load_n(&g_sh->commit_seq, __ATOMIC_ACQUIRE);
+            if (cs != last_cs) {
+                if (cs - last_cs > 1u) __atomic_fetch_add(&g_present_skips, cs - last_cs - 1u, __ATOMIC_RELAXED);
+                last_cs = cs;
+                u32 s = __atomic_load_n(&g_sh->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+                sdr_shm3_slot_t *ss = &g_sh->slot[s];
+                u32 gen = __atomic_load_n(&ss->gen, __ATOMIC_ACQUIRE);
+                if (gen != 0u) {
+                    u32 w = ss->w, h = ss->h;
+                    if (w > SHM3_MAX_W) w = SHM3_MAX_W;
+                    if (h > SHM3_MAX_H) h = SHM3_MAX_H;
+                    if (gen != cur_gen) { cur_dslot = shm3_begin(m, ss->w, ss->h, ss->frame_h, ss->fmt); copied = 0u; }
+                    present_copy_rows(m, cur_dslot, s, w, copied, h);
+                    for (u32 i = 0u; i < SHM3_OVL_W * SHM3_OVL_H; i++) m->ovl[i] = g_sh->ovl[i];
+                    if (__atomic_load_n(&ss->gen, __ATOMIC_ACQUIRE) == gen) {
+                        shm3_commit(m, cur_dslot, g_sh->mode, g_sh->freq_mhz, g_sh->signal_db, g_sh->ant_sel,
+                                    g_sh->hsync_score, g_sh->flags, g_sh->hud_meta);
+                    }
+                    done_gen = gen;
+                }
+                cur_gen = 0u; copied = 0u;
+            }
+            /* 2. rows of the field being built, as they finish */
+            u32 b = __atomic_load_n(&g_sh->build_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+            sdr_shm3_slot_t *bs = &g_sh->slot[b];
+            u32 bgen = __atomic_load_n(&bs->gen, __ATOMIC_ACQUIRE);
+            if (bgen != 0u && bgen != done_gen) {
+                u32 rr = __atomic_load_n(&bs->rows_ready, __ATOMIC_ACQUIRE);
+                u32 w = bs->w;
+                if (w > SHM3_MAX_W) w = SHM3_MAX_W;
+                if (rr > SHM3_MAX_H) rr = SHM3_MAX_H;
+                if (bgen != cur_gen) { cur_dslot = shm3_begin(m, bs->w, bs->h, bs->frame_h, bs->fmt); copied = 0u; cur_gen = bgen; }
+                if (rr > copied) {
+                    present_copy_rows(m, cur_dslot, b, w, copied, rr);
+                    if (__atomic_load_n(&bs->gen, __ATOMIC_ACQUIRE) == bgen) { copied = rr; shm3_stage(m, cur_dslot, copied); }
+                    else cur_gen = 0u;   /* the slot was reused under us: start that field over */
+                }
+            }
+            u64 dt = now_us() - t0;
+            if (dt > __atomic_load_n(&g_present_max_us, __ATOMIC_RELAXED)) __atomic_store_n(&g_present_max_us, dt, __ATOMIC_RELAXED);
+            if (dt >= 250000ULL) {
+                char pb[64], *pp = pb;
+                pp = buf_str(pp, "[present] blocked "); pp = buf_u64(pp, dt / 1000ULL); pp = buf_str(pp, " ms\n");
+                __atomic_store_n(&g_present_busy, 0u, __ATOMIC_SEQ_CST);
+                sys_write(1, pb, (size_t)(pp - pb));
+                continue;
+            }
+        }
+        __atomic_store_n(&g_present_busy, 0u, __ATOMIC_SEQ_CST);
+        if (seq == __atomic_load_n(&g_present_seq, __ATOMIC_ACQUIRE))
+            sc6(SYS_futex, (u64)&g_present_seq, (u64)FUTEX_WAIT_PRIVATE, (u64)seq, 0, 0, 0);
+    }
+}
 static void aux_kick(void)
 {
     __atomic_fetch_add(&g_aux_seq, 1u, __ATOMIC_RELEASE);
@@ -2799,6 +2923,8 @@ static void log_mem_line(void)
         op = buf_str(op, " meminfo=denied");
     }
     op = buf_str(op, " logw_max_ms="); op = buf_u64(op, __atomic_exchange_n(&g_logw_max_us, 0ULL, __ATOMIC_RELAXED) / 1000ULL);
+    op = buf_str(op, " pres_max_ms="); op = buf_u64(op, __atomic_exchange_n(&g_present_max_us, 0ULL, __ATOMIC_RELAXED) / 1000ULL);
+    op = buf_str(op, " pres_skip="); op = buf_u64(op, (u64)__atomic_load_n(&g_present_skips, __ATOMIC_RELAXED));
     op = buf_str(op, " log_drop="); op = buf_u64(op, (u64)__atomic_load_n(&g_log_drop, __ATOMIC_RELAXED));
     *op++ = '\n';
     log_out(ob, (size_t)(op - ob));
@@ -4356,6 +4482,8 @@ int c_main(int argc, char **argv)
     int worker_ok = (spawn_worker_thread(demod_worker_main, g_worker_stack + sizeof(g_worker_stack), CLONE_THREAD_FLAGS) > 0);
     if (!worker_ok) err_str("s2_sdr_daemon: decode worker thread failed to start, analog shows static only\n");
     g_dvr_thread_ok = (spawn_worker_thread(dvr_worker_main, g_dvr_stack + sizeof(g_dvr_stack), CLONE_THREAD_FLAGS) > 0);
+    if (spawn_worker_thread(present_worker_main, g_present_stack + sizeof(g_present_stack), CLONE_THREAD_FLAGS) <= 0)
+        err_str("s2_sdr_daemon: present thread failed to start, no picture\n");
     __atomic_store_n(&g_aux_ok,
                      spawn_worker_thread(aux_worker_main, g_aux_stack + sizeof(g_aux_stack), CLONE_THREAD_FLAGS) > 0,
                      __ATOMIC_RELEASE);
