@@ -18,7 +18,9 @@
  * rises with frequency, leaks in from 5..7.7 MHz. A (2*AA_K+1)-tap Blackman-windowed sinc at AA_HZ runs on the
  * despiked input first. */
 #ifndef AA_FS_MIN
-#define AA_FS_MIN 12.0e6
+#define AA_FS_MIN 1.0e12     /* off: on the goggles it took dec_us from ~8.5 to ~14 ms a field at 15.36 MSPS (budget
+                              * 16.7) for ~5 % in test_cvbs aa and no change in concealment on real CP captures.
+                              * -DAA_FS_MIN=12.0e6 turns it back on. */
 #endif
 #ifndef AA_HZ
 #define AA_HZ 1.2e6          /* cutoff above fsc: NTSC 4.78 MHz; PAL 5.63 (test_cvbs: fsc + 0.8 MHz cut PAL chroma to 0.67) */
