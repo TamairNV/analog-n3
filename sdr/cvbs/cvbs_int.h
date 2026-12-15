@@ -42,7 +42,6 @@ typedef struct {
     int64_t lam;                     /* line index, INT64_MIN = empty */
     int     ok;                      /* 0 = in a hole / not available */
     int   nclk, nin;               /* FM clicks removed / input samples (noise telemetry) */
-    int   nflat;                   /* samples in exact-zero runs (demod dead zone) bridged on this line */
 } cvbs_aline_t;
 
 typedef struct {                     /* per-slice line scratch */
