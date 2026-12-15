@@ -65,6 +65,9 @@ typedef unsigned long      size_t;
 #define SYS_mmap          222
 #define SYS_mlockall      230
 #define SYS_mlock         228
+#define SYS_mlock2        284
+#define SYS_sync_file_range 84
+#define SYS_fadvise64     223
 #define SYS_getrusage     165
 #define CLONE_THREAD_FLAGS (0x00000100u | 0x00000200u | 0x00000400u | 0x00000800u | 0x00010000u)
 #define SYS_wait4         260
@@ -274,19 +277,34 @@ static void mset(void *d, u8 v, size_t n) { u8 *p = (u8 *)d; while (n--) *p++ = 
  * hundreds of ms under DJI's I/O. Its lines go into a lock-free single-producer ring that aux_worker
  * drains; every other thread writes directly. */
 #define LOG_RING_SZ 65536u
-static char g_log_ring[LOG_RING_SZ];
-static volatile u32 g_log_wr = 0u, g_log_rd = 0u, g_log_drop = 0u;
+struct log_ring { char b[LOG_RING_SZ]; volatile u32 wr, rd; };
+static struct log_ring g_lr[2];            /* [0] demod thread, [1] main (USB stream) thread */
+static volatile u32 g_log_drop = 0u;
+static volatile u64 g_main_iter_max_us = 0ULL, g_main_poll_max_us = 0ULL;  /* main (stream) loop, per [perf] */
+static void main_max(volatile u64 *m, u64 dt) { if (dt > *m) *m = dt; }
+static const char *volatile g_main_sp = 0; /* main thread's stack top, set first thing in c_main */
+static int on_main_thread(void)
+{
+    const char *sp = (const char *)__builtin_frame_address(0), *top = g_main_sp;
+    return top && sp <= top && sp > top - (1u << 20);
+}
 static volatile u64 g_logw_max_us = 0ULL;   /* longest aux log write since the last [mem] line */
 static int  on_demod_thread(void);
+static int  aux_ready(void);
 static void aux_kick(void);
+/* The main thread reads the radio stream: a log write that waits on the journal there overflows the radio's
+ * buffer (a hole, then "[stall] stream stopped"), so its lines take the ring too, once aux_worker runs. */
 static void log_out(const void *b, size_t n)
 {
-    if (!on_demod_thread()) { sys_write(1, b, n); return; }
-    u32 wr = g_log_wr, rd = __atomic_load_n(&g_log_rd, __ATOMIC_ACQUIRE);
+    struct log_ring *r;
+    if (on_demod_thread()) r = &g_lr[0];
+    else if (aux_ready() && on_main_thread()) r = &g_lr[1];
+    else { sys_write(1, b, n); return; }
+    u32 wr = r->wr, rd = __atomic_load_n(&r->rd, __ATOMIC_ACQUIRE);
     if ((size_t)(wr - rd) + n > LOG_RING_SZ) { __atomic_fetch_add(&g_log_drop, 1u, __ATOMIC_RELAXED); return; }
     const char *c = (const char *)b;
-    for (size_t i = 0; i < n; i++) g_log_ring[(wr + (u32)i) & (LOG_RING_SZ - 1u)] = c[i];
-    __atomic_store_n(&g_log_wr, wr + (u32)n, __ATOMIC_RELEASE);
+    for (size_t i = 0; i < n; i++) r->b[(wr + (u32)i) & (LOG_RING_SZ - 1u)] = c[i];
+    __atomic_store_n(&r->wr, wr + (u32)n, __ATOMIC_RELEASE);
     aux_kick();
 }
 static void out_str(const char *s) { log_out(s, slen(s)); }
@@ -884,7 +902,12 @@ static u32 g_shm_gen = 0u;           /* field id written into slot.gen (never 0)
  * this identical, locked, anonymous shadow; present_worker_main copies the newest rows/frame into the file.
  * A slow store then only delays presentation and the decode keeps its timing. */
 static sdr_shm3_t g_sh_store __attribute__((aligned(4096)));
-static sdr_shm3_t *const g_sh = &g_sh_store;
+/* OFF by default (t45/t46 soaks): both died ~14-29 min in (dji_sys SIGPIPE, init killed its group) and the
+ * demod stalled with the present thread (dec_us 119 ms window after "[present] blocked 709 ms"): a store
+ * sleeping in page_mkwrite holds the shared mm's mmap lock, so it can convoy the other threads too. Enable
+ * with the file $ODJI_DIR/n3_present (read at start); g_sh is then the shadow, else the shm itself. */
+static int g_present_on = 0;
+static sdr_shm3_t *g_sh = 0;
 static u32 g_sh_gen = 0u;
 static volatile u32 g_present_seq = 0u, g_present_busy = 0u, g_present_closing = 1u, g_shm_epoch = 0u;
 static volatile u64 g_present_max_us = 0ULL;   /* longest copy+publish since the last [mem] line */
@@ -908,7 +931,7 @@ static int shm_ensure_mapped(void)
     if (m == (void *)-1 || !m) return -1;
     g_shm = (sdr_shm3_t *)m;
     {   /* keep the frame slots resident (they are written every field; mlockall ran before this mmap) */
-        s64 lr = sc6(SYS_mlock, (u64)m, sizeof(sdr_shm3_t), 0, 0, 0, 0);
+        s64 lr = sc6(SYS_mlock2, (u64)m, sizeof(sdr_shm3_t), 1 /* MLOCK_ONFAULT: only the rows in use */, 0, 0, 0);
         char mb[48], *mp = mb;
         mp = buf_str(mp, "[mem] mlock(shm) = "); mp = buf_s64(mp, lr); *mp++ = '\n';
         log_out(mb, (size_t)(mp - mb));
@@ -935,14 +958,15 @@ static int shm_ensure_mapped(void)
     }
     for (u32 i = 0u; i < SHM3_OVL_W * SHM3_OVL_H; i++) g_shm->ovl[i] = 0u;
     __atomic_store_n(&g_shm->magic, SDR_SHM3_MAGIC, __ATOMIC_RELEASE);
-    {   /* shadow: same slot bookkeeping; the present thread starts from its current commit */
+    g_sh = g_present_on ? &g_sh_store : g_shm;
+    if (g_present_on) {   /* shadow: same slot bookkeeping; the present thread starts from its current commit */
         static int sh_init = 0;
         if (!sh_init) {
             sh_init = 1;
             g_sh->nslots = SHM3_NSLOTS; g_sh->max_w = SHM3_MAX_W; g_sh->max_h = SHM3_MAX_H;
             g_sh->active_slot = 0u; g_sh->build_slot = 1u;
             for (u32 i = 0u; i < SHM3_NSLOTS; i++) { g_sh->slot[i].gen = 0u; g_sh->slot[i].rows_ready = 0u; g_sh->slot[i].h = 0u; }
-            s64 lr = sc6(SYS_mlock, (u64)g_sh, sizeof(sdr_shm3_t), 0, 0, 0, 0);
+            s64 lr = sc6(SYS_mlock2, (u64)g_sh, sizeof(sdr_shm3_t), 1 /* MLOCK_ONFAULT */, 0, 0, 0);
             if (lr != 0) out_str("[mem] mlock(shadow) failed\n");
         }
         __atomic_fetch_add(&g_shm_epoch, 1u, __ATOMIC_SEQ_CST);
@@ -1000,7 +1024,7 @@ static u32 shm3_begin(sdr_shm3_t *m, u32 w, u32 h, u32 frame_h, u32 fmt)
 {
     u32 s = sdr_shm3_next_slot(__atomic_load_n(&m->active_slot, __ATOMIC_RELAXED));
     sdr_shm3_slot_t *sl = &m->slot[s];
-    u32 *genp = (m == g_sh) ? &g_sh_gen : &g_shm_gen;   /* one counter per writer thread */
+    u32 *genp = (m != g_shm) ? &g_sh_gen : &g_shm_gen;   /* one counter per writer thread */
     if (++*genp == 0u) *genp = 1u;
     __atomic_store_n(&sl->gen, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&sl->rows_ready, 0u, __ATOMIC_RELAXED);
@@ -1022,7 +1046,7 @@ static void shm3_stage(sdr_shm3_t *m, u32 s, u32 rows)
     sdr_shm3_slot_t *sl = &m->slot[s];
     sl->ts_us = now_us();
     __atomic_store_n(&sl->rows_ready, rows, __ATOMIC_RELEASE);
-    if (m == g_sh) present_kick(); else shm_wake();
+    if (m != g_shm) present_kick(); else shm_wake();
 }
 
 static void shm3_commit(sdr_shm3_t *m, u32 s, u32 mode, u32 freq_mhz, s32 sig_db, u32 ant_sel,
@@ -1046,7 +1070,7 @@ static void shm3_commit(sdr_shm3_t *m, u32 s, u32 mode, u32 freq_mhz, s32 sig_db
     __atomic_store_n(&sl->rows_ready, sl->h, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shm->active_slot, s, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shm->commit_seq, g_shm->commit_seq + 1u, __ATOMIC_RELEASE);
-    if (m == g_sh) present_kick(); else shm_wake();
+    if (m != g_shm) present_kick(); else shm_wake();
 }
 
 /* 640x360 UI screens (scan card): exact legacy 3x path on the presenter. */
@@ -1385,6 +1409,13 @@ static void dvr_submit_video(int cvbs_ok, const s8 *bb, u32 nbytes, u32 seq,
     u32 wr = __atomic_load_n(&g_dvr_wr, __ATOMIC_RELAXED);
     u32 rd = __atomic_load_n(&g_dvr_rd, __ATOMIC_ACQUIRE);
     if ((wr - rd) >= 2u) return; /* SD busy: never stall live FPV feed! */
+    {   /* 30 fps: an interlaced source has 30 whole frames a second, and each submit costs the demod a
+         * 640x360 blit (ren_us 3-7.5 ms at 60 fps while recording) plus encoder CPU and flash I/O */
+        static u64 last_sub = 0ULL;
+        u64 t = now_us();
+        if (t - last_sub < 30000ULL) return;
+        last_sub = t;
+    }
     u32 *dst = g_dvr_ring[wr & 1u];
     if (cvbs_ok) {
         cvbs_blit_640x360(g_cv, dst, g_aspect_16_9);
@@ -1707,6 +1738,7 @@ static void update_scan_mask_hex(void)
 /* ---- Background status worker: keeps sysfs thermal read + /data rename off RT paths ---- */
 static u8           g_aux_stack[32768u] __attribute__((aligned(16)));
 static volatile int g_aux_ok      = 0;
+static int aux_ready(void) { return __atomic_load_n(&g_aux_ok, __ATOMIC_ACQUIRE); }
 static volatile u32 g_aux_seq     = 0u;
 static volatile u32 g_aux_pending = 0u;
 static volatile s32 g_aux_link    = 0;
@@ -1869,17 +1901,20 @@ static void aux_worker_main(void)
     for (;;) {
         u32 seq = __atomic_load_n(&g_aux_seq, __ATOMIC_ACQUIRE);
         int drained = 0;
-        for (;;) {   /* demod log lines first: they are what a blocked write would have delayed */
-            u32 rd = g_log_rd, wr = __atomic_load_n(&g_log_wr, __ATOMIC_ACQUIRE);
-            if (rd == wr) break;
-            u32 off = rd & (LOG_RING_SZ - 1u), n = wr - rd;
-            if (n > LOG_RING_SZ - off) n = LOG_RING_SZ - off;
-            u64 t0 = now_us();
-            sys_write(1, g_log_ring + off, n);
-            u64 dt = now_us() - t0;
-            if (dt > __atomic_load_n(&g_logw_max_us, __ATOMIC_RELAXED)) __atomic_store_n(&g_logw_max_us, dt, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_log_rd, rd + n, __ATOMIC_RELEASE);
-            drained = 1;
+        for (int ri = 0; ri < 2; ri++) {   /* ring log lines first: they are what a blocked write would have delayed */
+            struct log_ring *r = &g_lr[ri];
+            for (;;) {   /* whole lines per write, so the two rings never interleave mid-line */
+                u32 rd = r->rd, wr = __atomic_load_n(&r->wr, __ATOMIC_ACQUIRE);
+                if (rd == wr) break;
+                u32 off = rd & (LOG_RING_SZ - 1u), n = wr - rd;
+                if (n > LOG_RING_SZ - off) n = LOG_RING_SZ - off;
+                u64 t0 = now_us();
+                sys_write(1, r->b + off, n);
+                u64 dt = now_us() - t0;
+                if (dt > __atomic_load_n(&g_logw_max_us, __ATOMIC_RELAXED)) __atomic_store_n(&g_logw_max_us, dt, __ATOMIC_RELAXED);
+                __atomic_store_n(&r->rd, rd + n, __ATOMIC_RELEASE);
+                drained = 1;
+            }
         }
         if (__atomic_exchange_n(&g_aux_pending, 0u, __ATOMIC_ACQ_REL)) {
             seen = seq;
@@ -4123,6 +4158,8 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " pf="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_cp, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
+                pp = buf_str(pp, " main_max_ms="); pp = buf_u64(pp, __atomic_exchange_n(&g_main_iter_max_us, 0ULL, __ATOMIC_RELAXED) / 1000ULL);
+                pp = buf_str(pp, " poll_max_ms="); pp = buf_u64(pp, __atomic_exchange_n(&g_main_poll_max_us, 0ULL, __ATOMIC_RELAXED) / 1000ULL);
                 *pp++ = '\n';
                 log_out(pb, (size_t)(pp - pb));
                 if (++g_mem_log_n >= 60u) { g_mem_log_n = 0u; log_mem_line(); }
@@ -4272,6 +4309,7 @@ static void dvr_flush_clip(int fd, u32 nframes, u32 movi_bytes, u64 start_us, in
     sys_lseek(fd, 0, SEEK_END);
 }
 
+static u64 g_dvr_synced = 0ULL;
 static void dvr_worker_main(void)
 {
     sc6(SYS_setpriority, 0, 0, (u64)(s64)4, 0, 0, 0); /* strict background priority: never stall USB3/demod */
@@ -4289,6 +4327,7 @@ static void dvr_worker_main(void)
             if (dfd >= 0) {
                 nframes = 0u;
                 movi_bytes = 0u;
+                g_dvr_synced = 4096u;   /* keep the header page (rewritten every 60 frames) */
                 clip_start = now_us();
                 g_dvr_start_us = clip_start;
                 g_dvr_frames = 0u;
@@ -4347,6 +4386,16 @@ static void dvr_worker_main(void)
             movi_bytes += 8u + ((jsz + 1u) & ~1u);
             nframes++;
             g_dvr_frames = nframes;
+            {   /* Write back each MiB now and drop it from the page cache: left to the kernel, the clip piles
+                 * up as dirty cache (memory the goggles do not have) and flushes in bursts that queue every
+                 * DJI page-fault read behind it on the one eMMC (mq-deadline ignores ioprio). */
+                s64 pos = sys_lseek(dfd, 0, 1 /* SEEK_CUR */);
+                if (pos > 0 && (u64)pos >= g_dvr_synced + (1u << 20)) {
+                    sc6(SYS_sync_file_range, (u64)dfd, g_dvr_synced, (u64)pos - g_dvr_synced, 7u /* WAIT_BEFORE|WRITE|WAIT_AFTER */, 0, 0);
+                    sc6(SYS_fadvise64, (u64)dfd, g_dvr_synced, (u64)pos - g_dvr_synced, 4u /* POSIX_FADV_DONTNEED */, 0, 0);
+                    g_dvr_synced = (u64)pos;
+                }
+            }
 
             if ((nframes % 60u) == 0u) {
                 dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 0);
@@ -4364,6 +4413,7 @@ static void dvr_worker_main(void)
 /* ---- Main entry point ---- */
 int c_main(int argc, char **argv)
 {
+    g_main_sp = (const char *)__builtin_frame_address(0) + 4096;
     sys_mkdir(ODJI_DIR, 0777);
     load_saved_scan_results();
 
@@ -4445,10 +4495,12 @@ int c_main(int argc, char **argv)
     {   /* Keep the daemon's code and static buffers (~13 MiB, mostly rings it touches anyway) resident: under the
          * goggles' memory pressure (MemAvailable 26-80 MB) a paged-out page of a SCHED_FIFO thread is re-read from
          * flash behind DJI's I/O, and the demod sat off-CPU for 0.3-0.9 s ([gap] cpu_ms 0). MCL_CURRENT only: with
-         * MCL_FUTURE a later large mmap (bbdump N MiB) would be locked too. */
-        s64 r = sc6(SYS_mlockall, 1 /* MCL_CURRENT */, 0, 0, 0, 0, 0);
+         * MCL_FUTURE a later large mmap (bbdump N MiB) would be locked too. MCL_ONFAULT: lock pages as they are
+         * first touched, never populate untouched BSS (DVR buffers, unused stacks): t45 locked 22 MB and the
+         * goggles died of memory/IO starvation (dji_sys SIGPIPE, init killed its group) once the DVR ran. */
+        s64 r = sc6(SYS_mlockall, 1 /* MCL_CURRENT */ | 4 /* MCL_ONFAULT */, 0, 0, 0, 0, 0);
         char mb[64], *mp = mb;
-        mp = buf_str(mp, "[mem] mlockall(MCL_CURRENT) = ");
+        mp = buf_str(mp, "[mem] mlockall(MCL_CURRENT|MCL_ONFAULT) = ");
         mp = buf_s64(mp, r);
         *mp++ = '\n';
         log_out(mb, (size_t)(mp - mb));
@@ -4482,18 +4534,32 @@ int c_main(int argc, char **argv)
     int worker_ok = (spawn_worker_thread(demod_worker_main, g_worker_stack + sizeof(g_worker_stack), CLONE_THREAD_FLAGS) > 0);
     if (!worker_ok) err_str("s2_sdr_daemon: decode worker thread failed to start, analog shows static only\n");
     g_dvr_thread_ok = (spawn_worker_thread(dvr_worker_main, g_dvr_stack + sizeof(g_dvr_stack), CLONE_THREAD_FLAGS) > 0);
-    if (spawn_worker_thread(present_worker_main, g_present_stack + sizeof(g_present_stack), CLONE_THREAD_FLAGS) <= 0)
-        err_str("s2_sdr_daemon: present thread failed to start, no picture\n");
+    {
+        s64 pf = sys_open(ODJI_DIR "/n3_present", O_RDONLY, 0);
+        if (pf >= 0) { sys_close((int)pf); g_present_on = 1; out_str("[present] shadow + present thread ON (n3_present)\n"); }
+    }
+    if (g_present_on && spawn_worker_thread(present_worker_main, g_present_stack + sizeof(g_present_stack), CLONE_THREAD_FLAGS) <= 0) {
+        err_str("s2_sdr_daemon: present thread failed to start, writing the shm directly\n");
+        g_present_on = 0;
+    }
     __atomic_store_n(&g_aux_ok,
                      spawn_worker_thread(aux_worker_main, g_aux_stack + sizeof(g_aux_stack), CLONE_THREAD_FLAGS) > 0,
                      __ATOMIC_RELEASE);
 
+    u64 main_iter_t = 0ULL;
     for (;;) {
+        {   /* longest pass of this loop (it also reads the radio stream): the [perf] line shows it */
+            u64 t = now_us();
+            if (main_iter_t) main_max(&g_main_iter_max_us, t - main_iter_t);
+            main_iter_t = t;
+        }
         if (cur_mode != 1 || fd >= 0) __atomic_store_n(&g_bb_nolink, 0u, __ATOMIC_RELEASE);
         /* 1. Check /data/local/tmp/odji/menu.cmd (from native "ODJI" sidebar entry via mod_menu_inject) */
         {
             char mbuf[64];
+            u64 tpoll = now_us();
             s64 mfd = sys_open(PATH_MENU_CMD, O_RDONLY, 0);
+            main_max(&g_main_poll_max_us, now_us() - tpoll);
             if (mfd >= 0) {
                 s64 mn = sys_read((int)mfd, mbuf, sizeof(mbuf) - 1);
                 sys_close((int)mfd);
@@ -4534,10 +4600,12 @@ int c_main(int argc, char **argv)
         /* 2. Check /data/local/tmp/odji/analog.cmd for new complete lines (sdr_command_reader.h) */
         {
             static char cbuf[16384];
+            u64 tpoll = now_us();
             s64 cfd = sys_open(PATH_ANALOG_CMD, O_RDONLY, 0);
             if (cfd >= 0) {
                 s64 cn = sdr_cmd_read((int)cfd, &cmd_cur, cbuf, sizeof(cbuf));
                 sys_close((int)cfd);
+                main_max(&g_main_poll_max_us, now_us() - tpoll);
                 if (cn > 0) {
                     char *line = cbuf;
                     while (*line) {
