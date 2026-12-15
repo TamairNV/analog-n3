@@ -423,7 +423,7 @@ int main(int argc, char **argv)
         const double cn[] = { 0, 20 };
         for (int i = 0; i < 2; i++) {
             gen_t g = { &CVBS_STD_NTSC_M, 10.24e6, cn[i], 0.6, 0, 2 };
-            chk_t c = { &g, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            chk_t c = { &g, 0 };
             bars = cn[i] > 0 ? BARS_LOW : BARS;
             run_t r = run(&g, (long)(0.3 * 10.24e6), check_field, &c);
             printf("CNR %4.1f  fields %2d  OSD false colour %.4f  textured colour kept %.3f  bar chroma gain %.3f\n", cn[i], r.fields,
