@@ -1133,6 +1133,9 @@ static u32 g_fps_win_cnt = 0u;
 static volatile u32 g_bb_nolink = 0u;
 /** When the last picture went out (render_live_video_band), for the [gap] log. */
 static u64 g_last_render_us = 0ULL;
+static u64 g_last_render_cpu = 0ULL;  /* demod thread CPU time (us) at the last render: [gap] tells starved from busy */
+static u64 g_last_render_bbwr = 0ULL; /* stream bytes in at the last render: [gap] tells a stalled stream */
+static volatile u64 g_bb_wr;          /* defined with the stream ring below */
 static u32 g_auto_ant_idx = 3u;  /* Start on RX1 (0x02), probe all 4 chains on lock */
 static s32 g_finetune_nf = 0;
 static volatile int g_locked_ntsc = 0;
@@ -1310,15 +1313,22 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
     u64 tnow = now_us();
     if (g_last_render_us != 0ULL && tnow - g_last_render_us >= 250000ULL) {
         /* the screen held one picture this long: say so, the cause is in the lines around it */
-        char gb[96], *gp = gb;
+        char gb[160], *gp = gb;
         gp = buf_str(gp, "[gap] no new picture for ");
         gp = buf_u64(gp, (tnow - g_last_render_us) / 1000ULL);
         gp = buf_str(gp, " ms, nolink=");
         gp = buf_u64(gp, (u64)__atomic_load_n(&g_bb_nolink, __ATOMIC_RELAXED));
+        /* demod CPU in the gap (low = it was off-CPU / waiting) and stream KiB in (~ 1200 KiB/s at 10.24 MSPS) */
+        gp = buf_str(gp, " cpu_ms=");
+        gp = buf_u64(gp, (thread_cpu_us() - g_last_render_cpu) / 1000ULL);
+        gp = buf_str(gp, " in_kb=");
+        gp = buf_u64(gp, (__atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED) - g_last_render_bbwr) >> 10);
         *gp++ = '\n';
         sys_write(1, gb, (size_t)(gp - gb));
     }
     g_last_render_us = tnow;
+    g_last_render_cpu = thread_cpu_us();
+    g_last_render_bbwr = __atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED);
     if (g_fps_win_us == 0ULL) {
         g_fps_win_us = tnow;
         g_fps_win_cnt = 1u;
@@ -3339,13 +3349,18 @@ static void par_helper_loop(int id)
         rt_budget_tick(&rb);
         u32 g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
         if (g == seen) {
-            /* stay hot ~100 us: the next parfor of the strip follows within that, so no futex sleep/wake per dispatch */
-            u64 f, t0, t;
-            __asm__ volatile("mrs %0, cntfrq_el0\n\tmrs %1, cntvct_el0" : "=r"(f), "=r"(t0));
-            do {
-                __asm__ volatile("yield\n\tmrs %0, cntvct_el0" : "=r"(t) :: "memory");
-                g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
-            } while (g == seen && __atomic_load_n(&g_par_hot, __ATOMIC_RELAXED) && t - t0 < f / 10000u);
+            /* stay hot ~100 us: the next parfor of the strip follows within that, so no futex sleep/wake per dispatch.
+             * Not while SCHED_FIFO: an RT spin is never preempted by CFS, so two helpers spinning through every
+             * decode held ~1 CPU from DJI's services; over ~15 min of CP DUAL page faults took 230 ms, dji_sys died
+             * (SIGPIPE) and init killed its group with this daemon (t41 soak, 2026-12-15). An RT wake is fast anyway. */
+            if (!rb.rt) {
+                u64 f, t0, t;
+                __asm__ volatile("mrs %0, cntfrq_el0\n\tmrs %1, cntvct_el0" : "=r"(f), "=r"(t0));
+                do {
+                    __asm__ volatile("yield\n\tmrs %0, cntvct_el0" : "=r"(t) :: "memory");
+                    g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
+                } while (g == seen && __atomic_load_n(&g_par_hot, __ATOMIC_RELAXED) && t - t0 < f / 10000u);
+            }
             if (g == seen) {
                 futex_wait(&g_par_kick[id], seen);
                 continue;
