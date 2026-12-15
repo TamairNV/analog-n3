@@ -491,6 +491,24 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "aa")) {             /* same link (noise density) at 10.24 vs 15.36 MSPS (N3 CP) */
+        static uint8_t ref[2][640 * 300];
+        static fade_ctx_t fc;
+        const double fss[2] = { 10.24e6, 15.36e6 }, cn[4] = { 30, 20, 15, 12 };   /* CNR in 10.24 MHz */
+        for (int f = 0; f < 2; f++) {
+            gen_t g0 = { &CVBS_STD_NTSC_M, fss[f], 0, 0.6, 0, 0 };
+            fc.ref = ref; fc.mode = 0;
+            run(&g0, (long)(0.25 * fss[f]), fade_cb, &fc);
+            for (int i = 0; i < 4; i++) {
+                gen_t g = { &CVBS_STD_NTSC_M, fss[f], cn[i] - 10.0 * log10(fss[f] / 10.24e6), 0.6, 0, 0 };
+                fc.mode = 1; fc.snow = 0; fc.err = 0; fc.n = 0;
+                run_t r = run(&g, (long)(0.4 * fss[f]), fade_cb, &fc);
+                printf("fs %5.2f MSPS CNR %4.1f dB (in 10.24 MHz): fields %2d conc %4.1f%%  mean err %5.2f  snow px %6.3f%%\n",
+                       fss[f] / 1e6, cn[i], r.fields, 100 * r.conc, fc.n ? fc.err / fc.n : 0, fc.n ? 100.0 * fc.snow / fc.n : 0);
+            }
+        }
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "osd")) {             /* cross-colour on OSD glyphs vs chroma kept on bars */
         const double cn[] = { 0, 20 };
         for (int i = 0; i < 2; i++) {

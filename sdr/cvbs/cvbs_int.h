@@ -28,6 +28,9 @@ static inline double prof_now(void) { struct timespec t; clock_gettime(CLOCK_THR
 #define NSL      4                   /* max parallel slices */
 #define SP       64                  /* interpolation phases */
 #define ST       8                   /* interpolation taps */
+#ifndef AA_K
+#define AA_K     7                   /* fs > AA_FS_MIN input low-pass: 2*AA_K+1 taps */
+#endif
 #define XB       64                  /* pixels kept before the active window (the burst runs through the chroma path) */
 #define PXO      (XB + 4)            /* index of pixel 0 in px[] (4 more for the filters) */
 #define PX_N     (PXO + CVBS_W + 8)  /* line on the 640-px grid: px[PXO + x], x = -XB-4 .. 647 */
@@ -94,6 +97,8 @@ struct cvbs {
     int     nz_n;                            /* lines in nz_avg (0 after a reset: no hiding until 128) */
     uint32_t nz_hid;                          /* rows hidden as noise bursts (stats) */
     float   sinc[SP][ST];             /* input -> pixel grid: low-pass interpolator */
+    float   aa[AA_K + 1];             /* fs > AA_FS_MIN: extra input low-pass, centre tap first (symmetric) */
+    int     aa_on;
     uint16_t sinch[SP][ST];           /* the same in IEEE half precision (cfg.fp16 load path) */
     float   bp[3];                    /* chroma band-pass on the pixel grid: centre, +-1, +-2 */
     float   cbp[7];                   /* click filter: chroma band-pass on the input grid (fsc +- 1 MHz, 7 taps) */

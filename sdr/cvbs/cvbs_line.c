@@ -14,6 +14,15 @@
 #endif
 
 #define FC_HZ 5.0e6                  /* input low-pass: video to 4.2 MHz, FM noise (rising with f) above */
+/* Above AA_FS_MIN (the N3 CP's 15.36 MSPS) the 8-tap interpolator's roll-off is fs/4 wide (3.8 MHz): FM noise, which
+ * rises with frequency, leaks in from 5..7.7 MHz. A (2*AA_K+1)-tap Blackman-windowed sinc at AA_HZ runs on the
+ * despiked input first. */
+#ifndef AA_FS_MIN
+#define AA_FS_MIN 12.0e6
+#endif
+#ifndef AA_HZ
+#define AA_HZ 1.2e6          /* cutoff above fsc: NTSC 4.78 MHz; PAL 5.63 (test_cvbs: fsc + 0.8 MHz cut PAL chroma to 0.67) */
+#endif
 
 static double sincd(double x)
 {
@@ -38,6 +47,19 @@ void cvbs_line_init(cvbs_t *d)
 #if defined(__aarch64__)
         for (int j = 0; j < ST; j++) { union { __fp16 h; uint16_t u; } cv; cv.h = (__fp16)d->sinc[p][j]; d->sinch[p][j] = cv.u; }
 #endif
+    }
+    d->aa_on = (double)d->cfg.fs > AA_FS_MIN;
+    if (d->aa_on) {
+        const double c2 = 2.0 * (S->fsc + AA_HZ) / (double)d->cfg.fs;
+        double w[AA_K + 1], sum = 0.0;
+        for (int k = 0; k <= AA_K; k++) {
+            double s1, c1, s2, c2w;
+            m_sincos(CVBS_PI * (double)k / (double)(AA_K + 1), &s1, &c1);
+            m_sincos(2.0 * CVBS_PI * (double)k / (double)(AA_K + 1), &s2, &c2w);
+            w[k] = c2 * sincd(c2 * (double)k) * (0.42 + 0.5 * c1 + 0.08 * c2w);
+            sum += k ? 2.0 * w[k] : w[k];
+        }
+        for (int k = 0; k <= AA_K; k++) d->aa[k] = (float)(w[k] / sum);
     }
     /* chroma band-pass, 5 taps on the pixel grid: 0 at DC, 1 and flat at fsc */
     double wc = CVBS_2PI * S->fsc * S->act_us * 1e-6 / CVBS_W, s1, c1, s2, c2;
@@ -172,6 +194,16 @@ static int unwrap_in(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b2
     return nflat;
 }
 
+static void aa_fir(const float *h, const float *in, float *out, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (i < AA_K || i >= n - AA_K) { out[i] = in[i]; continue; }
+        float acc = h[0] * in[i];
+        for (int k = 1; k <= AA_K; k++) acc += h[k] * (in[i - k] + in[i + k]);
+        out[i] = acc;
+    }
+}
+
 /* cvbs_line_load's input stage in half precision (cfg.fp16): clamp, FM click removal (or a median of mk samples)
  * and the 8-tap interpolation, 8 output pixels per pass (one 8-lane multiply each, then a pairwise-add tree).
  * Returns the click count (always the lone-click test, so the click rate does not depend on the filter). */
@@ -210,6 +242,17 @@ static int load_px_f16(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *
             x[i] = acc;
         }
         src = x;
+    }
+    if (d->aa_on) {                      /* fs > AA_FS_MIN: input low-pass into the free buffer */
+        _Float16 *o = src == x ? x2 : x, hh[AA_K + 1];
+        for (int k = 0; k <= AA_K; k++) hh[k] = (_Float16)d->aa[k];
+        for (int i = 0; i < nin; i++) {
+            if (i < AA_K || i >= nin - AA_K) { o[i] = src[i]; continue; }
+            _Float16 acc = hh[0] * src[i];
+            for (int k = 1; k <= AA_K; k++) acc += hh[k] * (src[i - k] + src[i + k]);
+            o[i] = acc;
+        }
+        src = o;
     }
     const float16_t *tab = (const float16_t *)&d->sinch[0][0];
     const float16_t *xs = (const float16_t *)src;
@@ -290,6 +333,11 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
                 x[i] = acc;
             }
             x2 = x;                      /* the interpolation below reads x2 */
+        }
+        if (d->aa_on) {                  /* fs > AA_FS_MIN: input low-pass into the free buffer */
+            float *o = x2 == sc->raw ? sc->raw2 : sc->raw;
+            aa_fir(d->aa, x2, o, nin);
+            x2 = o;
         }
 
         /* low-pass interpolation onto the pixel grid (32.32 fixed-point position) */
