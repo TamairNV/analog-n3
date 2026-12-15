@@ -174,10 +174,10 @@ static void meas_slice(int i0, int i1, int sl, void *ctx)
  * next line (this line's end) is far above the link's typical noise and absolutely large. A uniformly weak link
  * raises the typical level, so it keeps its (noisy) picture instead of freezing. */
 #ifndef NZ_ABS
-#define NZ_ABS 0.10f     /* x sync height */
+#define NZ_ABS 0.30f     /* x sync height (lower-quartile scale; 0.2 hid 2.8 % of clean 15.36 CP rows) */
 #endif
 #ifndef NZ_REL
-#define NZ_REL 3.0f      /* x typical */
+#define NZ_REL 4.0f      /* x typical */
 #endif
 static float line_nz(const cvbs_t *d, int64_t lam)
 {

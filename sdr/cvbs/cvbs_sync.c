@@ -99,6 +99,10 @@ void cvbs_grid_fit(cvbs_t *d)
 
 /* ---------------------------------------------------------------- one H edge */
 
+#define NZ_BINS 64       /* tip-noise histogram: |step| in codes, 63 = 63 or more (a fade either way) */
+#ifndef NZ_Q
+#define NZ_Q 4
+#endif
 /* 50 % falling sync edge nearest to `pred` within +-win, with the line's tip and back-porch medians.
  * Returns 1 if found and the levels look like a sync pulse of the tracked height. */
 int cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank,
@@ -111,12 +115,27 @@ int cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win,
     if (n > LRAW) return 0;
     if (s0 < 0 || !avail(v, (double)s0, (double)(s0 + n)) || cvbs_in_hole(v, (double)s0, (double)(s0 + n))) return 0;
     for (int i = 0; i < n; i++) x[i] = cvbs_vget(d, v, (uint64_t)(s0 + i));
-    {   /* FM noise on this line: mean |step| along the predicted sync tip (flat in a clean signal, whatever the picture) */
+    {   /* FM noise on this line: lower quartile of |x[i+1] - x[i]| and of |x[i+3] - x[i]| along the predicted sync tip (flat in a clean signal, whatever
+         * the picture). At the bottom of the band the tip often carries a beat with a spur, not noise: an fs/3 tone
+         * at 10.24 MSPS (+-35 codes: x[i+3] = x[i]) or a click (pair) every ~5 samples at 15.36. The
+         * mean |step| read both as a fade and hid ~2-10 % of clean rows, most of them at the top of the field. */
         const int ta = (int)(pred - (double)s0 + 1.0 * spu), tb = (int)(pred - (double)s0 + 3.8 * spu);
-        float s = 0.0f;
+        uint8_t h1[NZ_BINS], h3[NZ_BINS];                              /* codes are integers: count, don't sort */
+        for (int b = 0; b < NZ_BINS; b++) { h1[b] = 0; h3[b] = 0; }
         int k = 0;
-        for (int i = ta + 1; i < tb && i < n; i++) if (i > 0) { s += m_fabsf(x[i] - x[i - 1]); k++; }
-        *nz = k ? s / (float)k : -1.0f;
+        for (int i = ta > 0 ? ta : 0; i + 3 < tb && i + 3 < n && k < 250; i++, k++) {
+            int v1 = (int)m_fabsf(x[i + 1] - x[i]), v3 = (int)m_fabsf(x[i + 3] - x[i]);
+            h1[v1 < NZ_BINS ? v1 : NZ_BINS - 1]++;
+            h3[v3 < NZ_BINS ? v3 : NZ_BINS - 1]++;
+        }
+        /* lower quartile of both: a fade is noisy everywhere; a beat leaves clean steps (clicks) or clean lag-3 (fs/3) */
+        if (k) {
+            const int want = k / NZ_Q + 1;
+            int q1 = NZ_BINS - 1, q3 = NZ_BINS - 1;
+            for (int b = 0, c = 0; b < NZ_BINS; b++) { c += h1[b]; if (c >= want) { q1 = b; break; } }
+            for (int b = 0, c = 0; b < q1; b++) { c += h3[b]; if (c >= want) { q3 = b; break; } }
+            *nz = (float)(q1 < q3 ? q1 : q3);
+        }
 #ifdef NZ_RAW
         if (*nz > 20.0f) {
             fprintf(stderr, "raw @%lld nz %.1f:", (long long)(s0 + ta), *nz);
