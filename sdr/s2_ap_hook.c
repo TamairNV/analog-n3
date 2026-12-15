@@ -192,6 +192,7 @@ static uint32_t g_warm_ctl;
 static uint32_t g_warm_rd_off;
 static uint32_t g_warm_wr;          /* DMA offset at the last poll of the last warm epoch */
 static uint32_t g_warm_tk;          /* tick when that epoch's warm state was saved */
+static uint32_t g_warm_cyc;         /* DWT->CYCCNT when g_warm_wr was sampled */
 static uint32_t g_warm_fm_state[5]; /* 1-ant: [0]=ps,[1]=praw,[2]=pb; 2-ant: [0]=pA,[1]=pB,[2]=prawA,[3]=prawB,[4]=pb */
 static int32_t  g_warm_dc_q10[4];   /* [0]=dcAi,[1]=dcAq,[2]=dcBi,[3]=dcBq */
 static uint32_t g_warm_ma_ab[2];    /* [0]=maA,[1]=maB */
@@ -2247,16 +2248,14 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
      * (ends 0x733b7000 < 0x733c0000). 0x117000 = 1,142,784 B (9.3 ms), a multiple of 96 and 256 B, and
      * larger than the 6 ms snap + 32768-sample lap margin. */
     /* CP offload (ENABLE_CP_OFFLOAD, OpenN3Display GPL-3.0): CP reads SHARERAM via MPU R10
-     * (0x73200000..0x733bffff). 0x7330d000+ collides after ~3-4 s; with the zero-seize stub
-     * (0x73052e1c == 0xf0154620) redirecting stock RXDFE pointers to 0x73200000, 0x73240000..0x7330bfff
-     * (0x000cc000 B = 6.80 ms) is proven clean. Without the stub, stock RXDFE reaches 0x7329dfff, so
-     * stay in 0x732a0000..0x7330bfff (0x0006c000 B = 3.60 ms, exact multiple of 32/64/96/128/192/256/4096 B,
-     * 4 KiB guard below 0x7330d000). */
+     * (0x73200000..0x733bffff). With our N3 seize fix (L1C2 search-hold + DSP decode suppress),
+     * the full 0x732a0000..0x733b6fff ring (0x00117000 B = 9.30 ms) is proven clean on CP
+     * (uniform noise across all 16 ring slices, 0 holes / 0 slips over 2+ min DUAL2+3) and
+     * avoids the ~0.7 holes/s mid-epoch snaps caused by the old 3.60 ms (0x0006c000) ring. */
 #ifdef ENABLE_CP_OFFLOAD
-    const int n3_zs_stub     = (use_cp && REG32(0x73052e1cu) == 0xf0154620u) ? 1 : 0;
-    const uint32_t ring_base = use_cp ? (n3_zs_stub ? 0x73240000u : 0x732a0000u)
+    const uint32_t ring_base = use_cp ? 0x732a0000u
                                       : (ring_lk ? LK_SRAM_RING_BASE : 0x732a0000u);
-    const uint32_t ring_len  = use_cp ? (n3_zs_stub ? 0x000cc000u : 0x0006c000u)
+    const uint32_t ring_len  = use_cp ? 0x00117000u
                                       : (ring_lk ? LK_SRAM_RING_LEN : 0x00117000u);
 #else
     const uint32_t ring_base = ring_lk ? LK_SRAM_RING_BASE : 0x732a0000u;
@@ -2302,25 +2301,28 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     if (keep_dma_warm && g_warm_ctl == warm_key &&
         REG32(L1C_RXDFE_DUMP_CTL + 0x00u) == expected_ctl) {
         uint32_t wr = REG32(base + 0x5cu);
+        uint32_t wr_cyc = DWT_CYCCNT_REG;
         if (wr >= ring_base && wr < ring_base + ring_len) {
             uint32_t wr_off = (wr - ring_base) & ~31u;
             uint32_t lag = (wr_off >= g_warm_rd_off) ? (wr_off - g_warm_rd_off)
                                                      : (ring_len - g_warm_rd_off + wr_off);
-            /* lag is modulo ring_len, so a gap of more than one ring (10.6 ms) since the last
-             * epoch shows up as a small lag. Bound it by the clock: backlog at the end of the
-             * last epoch + DMA since then (+2 ticks covers tick granularity and the last chunk).
-             * If that could reach a full ring, resume at live and count an overrun. A large but
-             * unlapped lag resumes and the loop's own (counted) snap handles it; this replaces
-             * the uncounted 6 ms snap and a third branch that was dead (lag < ring_len). */
+            /* lag is modulo ring_len, so a gap of more than one ring since the last epoch shows
+             * up as a small lag. Bound it with DWT->CYCCNT (624 MHz, wraps at 6.88 s) captured
+             * right when g_warm_wr was read, plus 16 KiB (~0.13 ms) margin for DMA burst
+             * granularity. The old tick+2 ms check tripped falsely on the N3 CP's 3.60 ms ring
+             * whenever a 1 ms tick rolled over between epochs (dropping ~1 ms without fill ->
+             * sync slip). */
             uint32_t end_lag = (g_warm_wr >= g_warm_rd_off) ? (g_warm_wr - g_warm_rd_off)
                                                             : (ring_len - g_warm_rd_off + g_warm_wr);
-            uint32_t el = XTASK_GET_TICK() - g_warm_tk + 2u;
+            uint32_t tk_el = XTASK_GET_TICK() - g_warm_tk;
             prev_wr = wr_off;
             dup2    = (int)g_warm_dup2;
             start_lag_b = lag;
             rd_off    = g_warm_rd_off;
             dma_total = lag;
-            if (el > 31u || end_lag + el * ((122880u << dup2) << wide_lag2) >= ring_len) {
+            uint32_t rate_b  = (206488u << dup2) << wide_lag2;
+            uint32_t est_adv = (uint32_t)(((uint64_t)(wr_cyc - g_warm_cyc) * rate_b) >> 20);
+            if (tk_el > 31u || wr_cyc == g_warm_cyc || end_lag + est_adv + 16384u >= ring_len) {
                 overruns    = 1u;
                 start_lag_b = ring_len;
                 rd_off      = wr_off;
@@ -2895,6 +2897,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         g_warm_rd_off    = rd_off;
         g_warm_wr        = prev_wr;
         g_warm_tk        = XTASK_GET_TICK();
+        g_warm_cyc       = last_poll_c;
         g_warm_dup2      = (uint8_t)dup2;
         for (uint32_t i = 0u; i < 5u; i++) g_warm_fm_state[i] = fm_state[i];
         for (uint32_t i = 0u; i < 4u; i++) g_warm_dc_q10[i]   = fm_dc_q10[i];

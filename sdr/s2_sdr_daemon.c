@@ -483,6 +483,7 @@ static void spec_reap_out(int fd);
 
 static volatile u32 g_cp_ready = 0u;  /* 1 = Sparrow2 CP 624 MHz hook booted & ready (CP_READY_MAGIC) */
 static volatile u32 g_cp_want  = 0u;  /* N3 opt-in (set-cp 0|1, default 0): request flag 64 on stream */
+static volatile u32 g_cp_dup_ok = 1u;  /* set-cpdup / conf cp_dup=: CP DUAL accepts dup=1 beats (Mode 2 = 68.5% load) */
 static volatile u32 g_bb_cp    = 0u;  /* active CP offload state for the epoch currently in g_bb_ring */
 
 static void close_sparrow2_bulk10(int fd)
@@ -1634,7 +1635,6 @@ static u32          g_agc_low_streak = 0u;
 static int g_seize_on = 0;   /* N3 seize fix word is live on the radio (see seize_apply) */
 static int g_seize_stub = 0; /* N3 zero-seize stub is live (s2_rf_switch.sh, n3_zero_seize): nothing to patch, retunes stay instant */
 static volatile int g_n3_0900 = 0; /* seize word seen (stock or patched): N3 0900 L1C2, no AUTO gain steps */
-static volatile u32 g_cp_dup_ok = 1u;   /* set-cpdup 0|1: CP DUAL accepts dup=1 beats */
 static inline u32 cp_offload_active(void)
 {
     if (!__atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE)) return 0u;
@@ -2170,6 +2170,11 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
             }
         } else if (starts_with(line, "rx_bw=")) {
             g_rx_bw20 = (parse_dec(line + 6) == 10) ? 0 : 1;
+        } else if (starts_with(line, "cp=")) {
+            /* analog.conf cp=0|1: second-core (CP) demod at boot; it still needs $ODJI_DIR/n3_cp to load */
+            __atomic_store_n(&g_cp_want, (parse_dec(line + 3) != 0) ? 1u : 0u, __ATOMIC_RELEASE);
+        } else if (starts_with(line, "cp_dup=")) {
+            g_cp_dup_ok = (parse_dec(line + 7) != 0) ? 1u : 0u;
         } else if (starts_with(line, "luma_sharp=")) {
             s32 sp = parse_dec(line + 11);
             g_sharp_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
@@ -2186,7 +2191,12 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
             }
         } else if (starts_with(line, "antenna=")) {
             int v = parse_dec(line + 8);
-            if (v >= 0 && v <= 8) *ant = (v >= 5) ? 5u : (u32)v;
+            if (v == 5) {   /* saved menu "DUAL": DUAL 2+3 needs the CP (M7 cannot keep up) */
+                __atomic_store_n(&g_cp_want, 1u, __ATOMIC_RELEASE);
+                *ant = 5u;
+            } else if (v >= 0 && v <= 8) {
+                *ant = (v >= 5) ? 5u : (u32)v;
+            }
         } else if (starts_with(line, "fine_tune=") || starts_with(line, "finetune=")) {
             /* The menu saves "fine_tune=" (auto | -3..3 MHz); "finetune=" is the old key. AUTO is
              * the nominal channel for now (no carrier tracking yet). 1 nf step = 1 MHz. */
@@ -4111,6 +4121,8 @@ int c_main(int argc, char **argv)
     u32 dead_streak = 0u; /* stream failures since the last good epoch (radio alive but not streaming) */
     u32 dup_streak = 0u;
     u32 dup_fix_tries = 0u;
+    u32 dup_rerolls = 0u;     /* CP DUAL: radio resets spent re-rolling the DMA format (dup=1 -> 0) */
+    int dup_reroll_now = 0;
     u64 last_dup_fix_us = 0ULL;
     int p0_ok = (spawn_worker_thread(par_helper_0, g_par_stack[0] + sizeof(g_par_stack[0]), CLONE_THREAD_FLAGS) > 0);
     int p1_ok = (spawn_worker_thread(par_helper_1, g_par_stack[1] + sizeof(g_par_stack[1]), CLONE_THREAD_FLAGS) > 0);
@@ -4261,6 +4273,7 @@ int c_main(int argc, char **argv)
                                             if (tres[0] != nf) out_str("s2_sdr_daemon: tune did not lock after setup\n");
                                             dup_streak = 0u;
                                             dup_fix_tries = 0u;
+                                            dup_rerolls = 0u;
                                             dead_streak = 0u;
                                             g_dual_fallback = g_dual_crashed;
                                             if (g_rf_gain_mode != 0 && g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
@@ -4330,6 +4343,7 @@ int c_main(int argc, char **argv)
                             last_tuned_nf = 0u;
                             dup_streak = 0u;
                             dup_fix_tries = 0u;
+                            dup_rerolls = 0u;
                             dead_streak = 0u;
                             g_dual_fallback = g_dual_crashed;
                             pipe_drain();
@@ -4376,6 +4390,7 @@ int c_main(int argc, char **argv)
                                     last_tuned_nf = 0u;
                                     dup_streak = 0u;
                                     dup_fix_tries = 0u;
+                                    dup_rerolls = 0u;
                                     dead_streak = 0u;
                                     g_dual_fallback = g_dual_crashed;
                                     pipe_drain();
@@ -4403,6 +4418,7 @@ int c_main(int argc, char **argv)
                                     n3_ch0_gain_apply(fd);
                                     dup_streak = 0u;
                                     dup_fix_tries = 0u;
+                                    dup_rerolls = 0u;
                                     g_dual_fallback = g_dual_crashed;
                                     pipe_pending_reset = 1;
                                     g_ant_probe_idx = 0u;
@@ -4420,11 +4436,17 @@ int c_main(int argc, char **argv)
                             else if (starts_with(av, "ant3"))   cur_ant = 2u;
                             else if (starts_with(av, "rx0"))    cur_ant = 3u;
                             else if (starts_with(av, "rx1"))    cur_ant = 4u;
-                            else if (starts_with(av, "dual"))   cur_ant = 5u; /* clean 0x0c ANT2+ANT3 MRC */
+                            else if (starts_with(av, "dual")) {
+                                __atomic_store_n(&g_cp_want, 1u, __ATOMIC_RELEASE);
+                                cur_ant = 5u; /* clean 0x0c ANT2+ANT3 MRC on CP */
+                            }
                             else if (starts_with(av, "hybrid")) cur_ant = 6u; /* DUAL when weak, best single when strong */
                             else {
                                 s32 v = parse_dec(av);
-                                if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 0u : (u32)v;  /* menu "DUAL" (5) -> AUTO single on the N3 */
+                                if (v == 5) {   /* menu "DUAL": DUAL 2+3 needs the CP (the M7 cannot keep up), so it turns the CP on */
+                                    __atomic_store_n(&g_cp_want, 1u, __ATOMIC_RELEASE);
+                                    cur_ant = 5u;
+                                } else if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 0u : (u32)v;
                             }
                             /* The menu re-sends this on every apply: only an actual change may
                              * clear the DUAL fallback or re-arm the AUTO probe (a cold DMA restart). */
@@ -4992,7 +5014,18 @@ int c_main(int argc, char **argv)
                     u32 cur_dup = (__atomic_load_n(&g_bb_tx_diag, __ATOMIC_RELAXED) >> 9) & 1u;
                     /* The CP has a dup=1 kernel (16 B/sample, clean pairs) and keeps 20 MHz: no re-clock to
                      * bw=4 and no single-antenna fallback while it runs DUAL (set-cpdup 0 restores both). */
-                    if (asel == 4u && cur_dup != 0u && !(cp_on && g_cp_dup_ok)) {
+                    if (asel == 4u && cur_dup != 0u && cp_on && !g_cp_dup_ok && dup_rerolls < 8u) {
+                        /* N3: the dual DMA format is drawn at each radio bring-up (dup=0 on ~1 in 2-6) and
+                         * the L1C takes a new bandwidth only at a tune, so the bw re-clock below cannot fix it.
+                         * Reset the radio (recovery sets it up again) until it comes up dup=0: DUAL on the CP
+                         * at dup=0 measured 60 fps, 0-1 slips/30 s; dup=1 overloads the CP (load > 100 %). */
+                        if (++dup_streak >= 2u) {
+                            dup_streak = 0u;
+                            dup_rerolls++;
+                            dup_reroll_now = 1;
+                            out_str("[sdr] CP DUAL dup=1 -> radio reset to re-draw the DMA format\n");
+                        }
+                    } else if (asel == 4u && cur_dup != 0u && !(cp_on && g_cp_dup_ok)) {
                         u64 t_now = now_us();
                         if (++dup_streak >= 2u && dup_fix_tries < 1u &&
                             (last_dup_fix_us == 0ULL || (t_now - last_dup_fix_us) >= 3000000ULL)) {
@@ -5089,6 +5122,21 @@ int c_main(int argc, char **argv)
                     frames  = g_pipe_frames;
                     cur_dbm = g_pipe_dbm;
                     hsync   = g_pipe_hsync;
+                    if (dup_reroll_now) {   /* as set-rxbw: drop the radio, the fd < 0 path sets it up again */
+                        dup_reroll_now = 0;
+                        g_cv_inited = 0;
+                        if (g_seize_on) {
+                            seize_reload(&fd);
+                        } else {
+                            if (__atomic_load_n(&g_bb_active, __ATOMIC_RELAXED)) bb_pause_worker();
+                            close_sparrow2_bulk10(fd);
+                            fd = -1;
+                            run_rf_switch("revert");
+                            g_rf_hooked = 0;
+                        }
+                        recov_fast_tries = 2u;   /* the hook is gone: straight to the full setup */
+                        last_recov_us = 0ULL;
+                    }
                 } else {
                     {
                         char eb[192], *ep = eb;

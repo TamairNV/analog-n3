@@ -330,9 +330,13 @@ static __attribute__((noinline)) uint32_t cp_update_dc(
         es += (uint32_t)(di + dq);
     }
     const int32_t mi = (si << 10) / (int32_t)cnt, mq = (sq << 10) / (int32_t)cnt;
-    if (cold_seed) { *io_dci = mi; *io_dcq = mq; }
-    else { *io_dci = (*io_dci + mi) >> 1; *io_dcq = (*io_dcq + mq) >> 1; }
     const uint32_t ma = es / (cnt << 1);
+    /* A step (the radio's DC re-program) moves the mean by more than ~ma/4, far above the ~ma/14 noise of a
+     * 128-sample mean: take it at once. Otherwise average 1/8, so a strong signal keeps a precise DC (a noisy
+     * one leaves a ripple at the carrier offset that reads as sync-tip noise downstream). */
+    int32_t ei = mi - *io_dci, eq = mq - *io_dcq;
+    if (cold_seed || (ei < 0 ? -ei : ei) + (eq < 0 ? -eq : eq) > (int32_t)(ma << 8)) { *io_dci = mi; *io_dcq = mq; }
+    else { *io_dci += ei >> 3; *io_dcq += eq >> 3; }
     *io_ma = (cold_seed || *io_ma == 0u) ? ma : ((*io_ma * 7u + ma) >> 3);
     const int32_t hi = (*io_dci + 512) >> 10, hq = (*io_dcq + 512) >> 10;   /* rounded */
     return ((uint32_t)(uint16_t)(int16_t)hi) | ((uint32_t)(uint16_t)(int16_t)hq << 16);
@@ -366,6 +370,20 @@ static __attribute__((noinline)) uint32_t cp_update_dc(
     "it      lo\n\t" \
     "ldrlo   r2,  [sp, #0]\n\t" \
     "str     r2,  [sp, #0]\n\t"
+
+/* Same without the click hold (5 instructions less): the dup=1 kernel reads 16 B/sample and is memory bound */
+#define CP_STEP64_NC(TMP) \
+    "eor.w   r14, r2,  r2,  asr #31\n\t" \
+    "eor.w   " TMP ", r12, r12, asr #31\n\t" \
+    "orr.w   r14, r14, " TMP "\n\t" \
+    "orr.w   r14, r14, #16\n\t" \
+    "clz     r14, r14\n\t" \
+    "rsb.w   r14, r14, #27\n\t" \
+    "asr.w   r2,  r2,  r14\n\t" \
+    "asr.w   r12, r12, r14\n\t" \
+    "and.w   r2,  r2,  #63\n\t" \
+    "bfi     r2,  r12, #6, #6\n\t" \
+    "ldrb.w  r2,  [r11, r2]\n\t"
 
 /* Full 15.36 MSPS exact cross-product FM demodulator (+ Instantaneous 360-deg Coherent Dual MRC!)
  * mode: 0 = 1-ant (8 B/s), 1 = 2-ant 360-MRC (dup=0, 8 B/s), 2 = 2-ant 360-MRC (dup=1, 16 B/s),
@@ -451,26 +469,49 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "bne.w   20b\n\t"
         "b.w     90f\n\t"
 
-        /* ==== MODE 2: 2-ANT 360-DEG COHERENT MRC (dup=1, 16B/s!) @ 15.36 MSPS (2 samps/STRH!) ==== */
+        /* ==== MODE 2: 2-ANT 360-DEG COHERENT MRC (dup=1, 16B/s!) @ 15.36 MSPS (4 samps/STR, 0 stack ops!) ==== */
         "30:\n\t"
-        "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* a0=r3,b0=r6, a1=r7,b1=r10 */
-        "ldr     r2,  [sp, #28]\n\t" "ssub16 r3, r3, r2\n\t" "ssub16 r7, r7, r2\n\t"
-        "ldr     r2,  [sp, #32]\n\t" "ssub16 r6, r6, r2\n\t" "ssub16 r10, r10, r2\n\t"
-        "ldr     r14, [sp, #12]\n\t"
-        "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
-        "ldr     r14, [sp, #24]\n\t"
-        "smlad   r2,  r6,  r14, r2\n\t" "smlsdx r12, r14, r6, r12\n\t"
-        CP_STEP64("r4")
-        "mov     r5,  r2\n\t"
-        "smuad   r2,  r7,  r3\n\t"  "smusdx r12, r3, r7\n\t"
-        "smlad   r2,  r10, r6, r2\n\t" "smlsdx r12, r6, r10, r12\n\t"
-        CP_STEP64("r4")
-        "orr.w   r5,  r5,  r2, lsl #8\n\t"
-        "strh    r5,  [r1], #2\n\t"
-        "str     r7,  [sp, #12]\n\t" "str r10, [sp, #24]\n\t"
-        "ldr     r2,  [sp, #16]\n\t"
-        "cmp     r1,  r2\n\t"
-        "bne.w   30b\n\t"
+        "ldr     r4,  [sp, #12]\n\t"        /* r4 = prev_za */
+        "ldr     r5,  [sp, #24]\n\t"        /* r5 = prev_zb */
+        "ldr     r8,  [sp, #28]\n\t"        /* r8 = dc_a */
+        "ldr     r9,  [sp, #32]\n\t"        /* r9 = dc_b */
+        "ldr     r10, [sp, #16]\n\t"        /* r10 = end_ptr */
+        "31:\n\t"
+        "pld     [r0, #256]\n\t"
+        "pld     [r0, #288]\n\t"
+        /* s0 */
+        "ldr     r3,  [r0, #0]\n\t"   "ldr r6, [r0, #12]\n\t"
+        "ssub16  r3,  r3,  r8\n\t"    "ssub16 r6, r6, r9\n\t"
+        "smuad   r2,  r3,  r4\n\t"    "smusdx r12, r4, r3\n\t"
+        "smlad   r2,  r6,  r5, r2\n\t" "smlsdx r12, r5, r6, r12\n\t"
+        CP_STEP64_NC("r4")
+        "mov     r7,  r2\n\t"
+        /* s1 */
+        "ldr     r4,  [r0, #16]\n\t"  "ldr r5, [r0, #28]\n\t"
+        "ssub16  r4,  r4,  r8\n\t"    "ssub16 r5, r5, r9\n\t"
+        "smuad   r2,  r4,  r3\n\t"    "smusdx r12, r3, r4\n\t"
+        "smlad   r2,  r5,  r6, r2\n\t" "smlsdx r12, r6, r5, r12\n\t"
+        CP_STEP64_NC("r3")
+        "orr.w   r7,  r7,  r2, lsl #8\n\t"
+        /* s2 */
+        "ldr     r3,  [r0, #32]\n\t"  "ldr r6, [r0, #44]\n\t"
+        "ssub16  r3,  r3,  r8\n\t"    "ssub16 r6, r6, r9\n\t"
+        "smuad   r2,  r3,  r4\n\t"    "smusdx r12, r4, r3\n\t"
+        "smlad   r2,  r6,  r5, r2\n\t" "smlsdx r12, r5, r6, r12\n\t"
+        CP_STEP64_NC("r4")
+        "orr.w   r7,  r7,  r2, lsl #16\n\t"
+        /* s3 */
+        "ldr     r4,  [r0, #48]\n\t"  "ldr r5, [r0, #60]\n\t"
+        "add     r0,  r0,  #64\n\t"
+        "ssub16  r4,  r4,  r8\n\t"    "ssub16 r5, r5, r9\n\t"
+        "smuad   r2,  r4,  r3\n\t"    "smusdx r12, r3, r4\n\t"
+        "smlad   r2,  r5,  r6, r2\n\t" "smlsdx r12, r6, r5, r12\n\t"
+        CP_STEP64_NC("r3")
+        "orr.w   r7,  r7,  r2, lsl #24\n\t"
+        "str     r7,  [r1], #4\n\t"
+        "cmp     r1,  r10\n\t"
+        "bne.w   31b\n\t"
+        "str     r4,  [sp, #12]\n\t"  "str r5, [sp, #24]\n\t"
         "b.w     90f\n\t"
 
         /* ==== MODE 3/4: 7.68 MSPS B/W (1-ant or 2-ant 360-MRC dup=0, 8B/s) ==== */
