@@ -61,6 +61,7 @@ typedef unsigned long      size_t;
 #define SYS_exit_group    94
 #define SYS_munmap        215
 #define SYS_clone         220
+#define SYS_prctl         167
 #define SYS_execve        221
 #define SYS_mmap          222
 #define SYS_mlockall      230
@@ -899,9 +900,26 @@ static u32 g_shm_gen = 0u;           /* field id written into slot.gen (never 0)
 /* The demod and UI never store into the shm file itself: it is an ext4 MAP_SHARED file (tmpfs is closed to
  * our SELinux context on N3 0900), and after each writeback the first store to a page takes page_mkwrite,
  * which can sleep 0.3-0.5 s on the jbd2 journal (t44 soak: prev_ren_ms = whole [gap], nvcsw=1). They write
- * this identical, locked, anonymous shadow; present_worker_main copies the newest rows/frame into the file.
+ * this identical, locked, shared anonymous shadow; the copier process copies the newest rows/frame into the file.
  * A slow store then only delays presentation and the decode keeps its timing. */
-static sdr_shm3_t g_sh_store __attribute__((aligned(4096)));
+/* t49: the copier is a separate PROCESS (own mm, CFS), forked before any thread starts. A store sleeping in
+ * page_mkwrite then holds only its mmap lock, and at normal priority it cannot starve DJI's FIFO 1 per-CPU
+ * Thread_Monitor / rcuc the way the t45/t46 FIFO 1 thread did. Shadow + control live in one shared anonymous
+ * mapping (ctl in the first page); FUTEX_WAIT/WAKE are the shared (non-private) ops. */
+struct present_ctl {
+    volatile u32 seq, busy, closing, epoch, stop, served, skips;
+    volatile u64 max_us;
+};
+static struct present_ctl g_pctl_local = { 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0ULL };
+static struct present_ctl *g_pctl = &g_pctl_local;
+static sdr_shm3_t *g_sh_shared = 0;
+static int g_in_present_child = 0;
+#define g_present_seq     (g_pctl->seq)
+#define g_present_busy    (g_pctl->busy)
+#define g_present_closing (g_pctl->closing)
+#define g_shm_epoch       (g_pctl->epoch)
+#define g_present_max_us  (g_pctl->max_us)
+#define g_present_skips   (g_pctl->skips)
 /* OFF by default (t45/t46 soaks): both died ~14-29 min in (dji_sys SIGPIPE, init killed its group) and the
  * demod stalled with the present thread (dec_us 119 ms window after "[present] blocked 709 ms"): a store
  * sleeping in page_mkwrite holds the shared mm's mmap lock, so it can convoy the other threads too. Enable
@@ -909,9 +927,6 @@ static sdr_shm3_t g_sh_store __attribute__((aligned(4096)));
 static int g_present_on = 0;
 static sdr_shm3_t *g_sh = 0;
 static u32 g_sh_gen = 0u;
-static volatile u32 g_present_seq = 0u, g_present_busy = 0u, g_present_closing = 1u, g_shm_epoch = 0u;
-static volatile u64 g_present_max_us = 0ULL;   /* longest copy+publish since the last [mem] line */
-static volatile u32 g_present_skips = 0u;      /* finished frames never copied (newer one already waiting) */
 static void present_kick(void);
 static volatile s32 g_scale_native = 0; /* 0 = FULL 1080 (smooth NEON 2.25x), 1 = NATIVE 2X (NTSC 1280x960 crisp) */
 static u32 g_field_seq = 0u;         /* strip-path field counter: staged SHM rows belong to one field */
@@ -958,7 +973,7 @@ static int shm_ensure_mapped(void)
     }
     for (u32 i = 0u; i < SHM3_OVL_W * SHM3_OVL_H; i++) g_shm->ovl[i] = 0u;
     __atomic_store_n(&g_shm->magic, SDR_SHM3_MAGIC, __ATOMIC_RELEASE);
-    g_sh = g_present_on ? &g_sh_store : g_shm;
+    g_sh = g_present_on ? g_sh_shared : g_shm;
     if (g_present_on) {   /* shadow: same slot bookkeeping; the present thread starts from its current commit */
         static int sh_init = 0;
         if (!sh_init) {
@@ -1000,13 +1015,7 @@ static void shm_close_digital(void)
         if (!__atomic_load_n(&g_present_busy, __ATOMIC_SEQ_CST)) { busy = 0; break; }
         sleep_ms(1);
     }
-    if (busy && g_shm) {   /* never unmap under the present thread: leak the mapping instead */
-        out_str("[present] still busy at digital switch: shm left mapped\n");
-        g_shm->mode = 0u;
-        __atomic_store_n(&g_shm->commit_seq, g_shm->commit_seq + 1u, __ATOMIC_RELEASE);
-        shm_wake();
-        g_shm = NULL;
-    }
+    if (busy) out_str("[present] copier still busy at digital switch (its own mapping: safe to go on)\n");
     if (g_shm) {
         g_shm->mode = 0u;
         __atomic_store_n(&g_shm->commit_seq, g_shm->commit_seq + 1u, __ATOMIC_RELEASE);
@@ -1064,8 +1073,9 @@ static void shm3_commit(sdr_shm3_t *m, u32 s, u32 mode, u32 freq_mhz, s32 sig_db
     g_shm->flags        = flags;
     g_shm->hud_meta     = hud_meta;
     g_shm->present_mode = SHM3_PRESENT_FIELD;
-    g_shm->scaler_mode  = __atomic_load_n(&g_scale_native, __ATOMIC_RELAXED) ? SHM3_SCALER_NATIVE2X
-                                                                             : SHM3_SCALER_SMOOTH;
+    g_shm->scaler_mode  = g_in_present_child ? g_sh->scaler_mode
+                        : (__atomic_load_n(&g_scale_native, __ATOMIC_RELAXED) ? SHM3_SCALER_NATIVE2X
+                                                                              : SHM3_SCALER_SMOOTH);
     g_shm->frame_ts_us  = t;
     __atomic_store_n(&sl->rows_ready, sl->h, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shm->active_slot, s, __ATOMIC_RELEASE);
@@ -1808,7 +1818,21 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
 static void present_kick(void)
 {
     __atomic_fetch_add(&g_present_seq, 1u, __ATOMIC_RELEASE);
-    sc6(SYS_futex, (u64)&g_present_seq, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
+    sc6(SYS_futex, (u64)&g_present_seq, (u64)FUTEX_WAKE, 1u, 0, 0, 0);
+    /* watchdog: the copier made no progress for 2 s while being kicked -> stop it, write the shm directly */
+    static u32 last_served = 0u;
+    static u64 served_t = 0ULL;
+    u32 sv = __atomic_load_n(&g_pctl->served, __ATOMIC_ACQUIRE);
+    u64 t = now_us();
+    if (sv != last_served || served_t == 0ULL) { last_served = sv; served_t = t; }
+    else if (t - served_t > 2000000ULL && g_present_on) {
+        __atomic_store_n(&g_pctl->stop, 1u, __ATOMIC_SEQ_CST);
+        sc6(SYS_futex, (u64)&g_present_seq, (u64)FUTEX_WAKE, 1u, 0, 0, 0);
+        g_present_on = 0;
+        if (g_shm) g_sh = g_shm;
+        g_stage_open = 0;   /* the open field's slot index belonged to the shadow */
+        out_str("[present] copier made no progress for 2 s: stopped, writing the shm directly\n");
+    }
 }
 static void present_copy_rows(sdr_shm3_t *m, u32 dslot, u32 sslot, u32 w, u32 r0, u32 r1)
 {
@@ -1819,15 +1843,46 @@ static void present_copy_rows(sdr_shm3_t *m, u32 dslot, u32 sslot, u32 w, u32 r0
         if (w & 1u) m->pixels[dslot][r * SHM3_MAX_W + w - 1u] = g_sh->pixels[sslot][r * SHM3_MAX_W + w - 1u];
     }
 }
-static u8 g_present_stack[32768u] __attribute__((aligned(16)));
-static void present_worker_main(void)
+/* The copier's own mapping of the shm file: dropped on a digital switch, re-opened for each new epoch. */
+static sdr_shm3_t *present_child_map(u32 ep, u32 *mapped_ep)
 {
-    set_rt_fifo(1);   /* below the demod (2) and main (3): it only copies, and it may sleep in page_mkwrite */
-    u32 epoch_seen = 0xffffffffu, cur_gen = 0u, cur_dslot = 0u, copied = 0u, last_cs = 0u, done_gen = 0u;
+    if (g_shm && *mapped_ep == ep) return g_shm;
+    if (g_shm) { sys_munmap(g_shm, sizeof(sdr_shm3_t)); g_shm = NULL; }
+    s64 fd = sys_open(PATH_SHM_BIN, O_RDWR, 0);
+    if (fd < 0) return NULL;
+    void *mm = sys_mmap(NULL, sizeof(sdr_shm3_t), PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
+    sys_close((int)fd);
+    if (mm == (void *)-1 || !mm) return NULL;
+    sc6(SYS_mlock2, (u64)mm, sizeof(sdr_shm3_t), 1 /* MLOCK_ONFAULT */, 0, 0, 0);
+    g_shm = (sdr_shm3_t *)mm;
+    *mapped_ep = ep;
+    return g_shm;
+}
+static void present_child_main(void)
+{
+    sc6(SYS_prctl, 1 /* PR_SET_PDEATHSIG */, 9, 0, 0, 0, 0);
+    sc6(SYS_prctl, 15 /* PR_SET_NAME */, (u64)"s2_sdr_present", 0, 0, 0, 0);
+    sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0);   /* CFS: may sleep in page_mkwrite, never starves anyone */
+    g_in_present_child = 1;
+    g_main_sp = 0;                 /* this copy's log lines go straight out (no ring drains here) */
+    __atomic_store_n(&g_aux_ok, 0, __ATOMIC_RELAXED);
+    g_shm = NULL;
+    g_sh = g_sh_shared;
+    out_str("[present] copier process up\n");
+    u32 epoch_seen = 0xffffffffu, mapped_ep = 0xffffffffu, cur_gen = 0u, cur_dslot = 0u, copied = 0u, last_cs = 0u, done_gen = 0u;
     for (;;) {
+        if (__atomic_load_n(&g_pctl->stop, __ATOMIC_SEQ_CST)) {
+            if (g_shm) sys_munmap(g_shm, sizeof(sdr_shm3_t));
+            sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+        }
         u32 seq = __atomic_load_n(&g_present_seq, __ATOMIC_ACQUIRE);
         __atomic_store_n(&g_present_busy, 1u, __ATOMIC_SEQ_CST);
-        sdr_shm3_t *m = __atomic_load_n(&g_present_closing, __ATOMIC_SEQ_CST) ? (sdr_shm3_t *)0 : g_shm;
+        sdr_shm3_t *m = NULL;
+        if (__atomic_load_n(&g_present_closing, __ATOMIC_SEQ_CST)) {
+            if (g_shm) { sys_munmap(g_shm, sizeof(sdr_shm3_t)); g_shm = NULL; mapped_ep = 0xffffffffu; }
+        } else {
+            m = present_child_map(__atomic_load_n(&g_shm_epoch, __ATOMIC_ACQUIRE), &mapped_ep);
+        }
         if (m) {
             u64 t0 = now_us();
             u32 ep = __atomic_load_n(&g_shm_epoch, __ATOMIC_ACQUIRE);
@@ -1885,8 +1940,9 @@ static void present_worker_main(void)
             }
         }
         __atomic_store_n(&g_present_busy, 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_pctl->served, seq, __ATOMIC_RELEASE);
         if (seq == __atomic_load_n(&g_present_seq, __ATOMIC_ACQUIRE))
-            sc6(SYS_futex, (u64)&g_present_seq, (u64)FUTEX_WAIT_PRIVATE, (u64)seq, 0, 0, 0);
+            sc6(SYS_futex, (u64)&g_present_seq, (u64)0 /* FUTEX_WAIT, shared */, (u64)seq, 0, 0, 0);
     }
 }
 static void aux_kick(void)
@@ -4492,6 +4548,24 @@ int c_main(int argc, char **argv)
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-16, 0, 0, 0); /* top USB3 URB reaper priority -> zero Sparrow2 SHARERAM overruns! */
     set_rt_fifo(3); /* short bursts only (<5% CPU): keeps URBs and M7 TX ring flowing above dji_glasses (2) */
     out_str("s2_sdr_daemon online (standalone Analog Source <-> stock DJI O4 Digital)\n");
+    {   /* Optional copier process (file $ODJI_DIR/n3_present): forked first, before mlockall, threads or big
+         * buffers are touched, so its copy-on-write share of the daemon stays small. */
+        s64 pf = sys_open(ODJI_DIR "/n3_present", O_RDONLY, 0);
+        if (pf >= 0) {
+            sys_close((int)pf);
+            void *sm = sys_mmap(NULL, 4096u + sizeof(sdr_shm3_t), PROT_READ | PROT_WRITE,
+                                MAP_SHARED | 0x20 /* MAP_ANONYMOUS */, -1, 0);
+            if (sm != (void *)-1 && sm) {
+                g_pctl = (struct present_ctl *)sm;
+                g_pctl->closing = 1u;
+                g_sh_shared = (sdr_shm3_t *)((u8 *)sm + 4096u);
+                s64 pid = sc6(SYS_clone, 17 /* SIGCHLD: a plain fork */, 0, 0, 0, 0, 0);
+                if (pid == 0) { present_child_main(); sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0); }
+                if (pid > 0) { g_present_on = 1; out_str("[present] copier process ON (n3_present)\n"); }
+                else { g_pctl = &g_pctl_local; err_str("[present] fork failed: writing the shm directly\n"); }
+            }
+        }
+    }
     {   /* Keep the daemon's code and static buffers (~13 MiB, mostly rings it touches anyway) resident: under the
          * goggles' memory pressure (MemAvailable 26-80 MB) a paged-out page of a SCHED_FIFO thread is re-read from
          * flash behind DJI's I/O, and the demod sat off-CPU for 0.3-0.9 s ([gap] cpu_ms 0). MCL_CURRENT only: with
@@ -4534,14 +4608,6 @@ int c_main(int argc, char **argv)
     int worker_ok = (spawn_worker_thread(demod_worker_main, g_worker_stack + sizeof(g_worker_stack), CLONE_THREAD_FLAGS) > 0);
     if (!worker_ok) err_str("s2_sdr_daemon: decode worker thread failed to start, analog shows static only\n");
     g_dvr_thread_ok = (spawn_worker_thread(dvr_worker_main, g_dvr_stack + sizeof(g_dvr_stack), CLONE_THREAD_FLAGS) > 0);
-    {
-        s64 pf = sys_open(ODJI_DIR "/n3_present", O_RDONLY, 0);
-        if (pf >= 0) { sys_close((int)pf); g_present_on = 1; out_str("[present] shadow + present thread ON (n3_present)\n"); }
-    }
-    if (g_present_on && spawn_worker_thread(present_worker_main, g_present_stack + sizeof(g_present_stack), CLONE_THREAD_FLAGS) <= 0) {
-        err_str("s2_sdr_daemon: present thread failed to start, writing the shm directly\n");
-        g_present_on = 0;
-    }
     __atomic_store_n(&g_aux_ok,
                      spawn_worker_thread(aux_worker_main, g_aux_stack + sizeof(g_aux_stack), CLONE_THREAD_FLAGS) > 0,
                      __ATOMIC_RELEASE);
