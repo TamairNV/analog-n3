@@ -63,6 +63,9 @@ typedef unsigned long      size_t;
 #define SYS_clone         220
 #define SYS_execve        221
 #define SYS_mmap          222
+#define SYS_mlockall      230
+#define SYS_mlock         228
+#define SYS_getrusage     165
 #define CLONE_THREAD_FLAGS (0x00000100u | 0x00000200u | 0x00000400u | 0x00000800u | 0x00010000u)
 #define SYS_wait4         260
 #define SIGCHLD           17
@@ -267,7 +270,26 @@ static void scpy(char *d, const char *s) { while ((*d++ = *s++) != 0); }
 static void scat(char *d, const char *s) { while (*d) d++; scpy(d, s); }
 static void mset(void *d, u8 v, size_t n) { u8 *p = (u8 *)d; while (n--) *p++ = v; }
 
-static void out_str(const char *s) { sys_write(1, s, slen(s)); }
+/* The demod thread never writes the log itself: a write to /data can wait behind the ext4 journal for
+ * hundreds of ms under DJI's I/O. Its lines go into a lock-free single-producer ring that aux_worker
+ * drains; every other thread writes directly. */
+#define LOG_RING_SZ 65536u
+static char g_log_ring[LOG_RING_SZ];
+static volatile u32 g_log_wr = 0u, g_log_rd = 0u, g_log_drop = 0u;
+static volatile u64 g_logw_max_us = 0ULL;   /* longest aux log write since the last [mem] line */
+static int  on_demod_thread(void);
+static void aux_kick(void);
+static void log_out(const void *b, size_t n)
+{
+    if (!on_demod_thread()) { sys_write(1, b, n); return; }
+    u32 wr = g_log_wr, rd = __atomic_load_n(&g_log_rd, __ATOMIC_ACQUIRE);
+    if ((size_t)(wr - rd) + n > LOG_RING_SZ) { __atomic_fetch_add(&g_log_drop, 1u, __ATOMIC_RELAXED); return; }
+    const char *c = (const char *)b;
+    for (size_t i = 0; i < n; i++) g_log_ring[(wr + (u32)i) & (LOG_RING_SZ - 1u)] = c[i];
+    __atomic_store_n(&g_log_wr, wr + (u32)n, __ATOMIC_RELEASE);
+    aux_kick();
+}
+static void out_str(const char *s) { log_out(s, slen(s)); }
 static void err_str(const char *s) { sys_write(2, s, slen(s)); }
 
 /* SCHED_FIFO for the deadline-bound threads (calling thread only). A nice value only biases
@@ -296,6 +318,24 @@ static u64 thread_cpu_us(void)
     struct timespec ts = {0, 0};
     sc6(SYS_clock_gettime, 3 /* CLOCK_THREAD_CPUTIME_ID */, (u64)&ts, 0, 0, 0, 0);
     return (u64)ts.tv_sec * 1000000ULL + (u64)ts.tv_nsec / 1000ULL;
+}
+/* This thread's page faults (getrusage RUSAGE_THREAD): ru_minflt / ru_majflt are longs 8 and 9 after the two timevals. */
+static void thread_faults(u64 *minflt, u64 *majflt)
+{
+    long ru[18];
+    for (int i = 0; i < 18; i++) ru[i] = 0;
+    sc6(SYS_getrusage, 1 /* RUSAGE_THREAD */, (u64)ru, 0, 0, 0, 0);
+    *minflt = (u64)ru[8];
+    *majflt = (u64)ru[9];
+}
+/* voluntary (sleep/IO wait) and involuntary (preempted) context switches of this thread: ru[16], ru[17] */
+static void thread_csw(u64 *nv, u64 *niv)
+{
+    long ru[18];
+    for (int i = 0; i < 18; i++) ru[i] = 0;
+    sc6(SYS_getrusage, 1 /* RUSAGE_THREAD */, (u64)ru, 0, 0, 0, 0);
+    *nv = (u64)ru[16];
+    *niv = (u64)ru[17];
 }
 static void rt_budget_init(struct rt_budget *b, int prio)
 {
@@ -855,6 +895,12 @@ static int shm_ensure_mapped(void)
     sys_close((int)fd);
     if (m == (void *)-1 || !m) return -1;
     g_shm = (sdr_shm3_t *)m;
+    {   /* keep the frame slots resident (they are written every field; mlockall ran before this mmap) */
+        s64 lr = sc6(SYS_mlock, (u64)m, sizeof(sdr_shm3_t), 0, 0, 0, 0);
+        char mb[48], *mp = mb;
+        mp = buf_str(mp, "[mem] mlock(shm) = "); mp = buf_s64(mp, lr); *mp++ = '\n';
+        log_out(mb, (size_t)(mp - mb));
+    }
     __atomic_store_n(&g_shm->magic, 0u, __ATOMIC_RELEASE); /* readers ignore until fully set up */
     g_shm->version      = SDR_SHM3_VERSION;
     g_shm->hdr_size     = (u32)__builtin_offsetof(sdr_shm3_t, ovl);
@@ -1135,6 +1181,11 @@ static volatile u32 g_bb_nolink = 0u;
 static u64 g_last_render_us = 0ULL;
 static u64 g_last_render_cpu = 0ULL;  /* demod thread CPU time (us) at the last render: [gap] tells starved from busy */
 static u64 g_last_render_bbwr = 0ULL; /* stream bytes in at the last render: [gap] tells a stalled stream */
+static u64 g_last_render_majflt = 0ULL, g_last_render_minflt = 0ULL;   /* demod thread page faults at the last render */
+static volatile u32 g_pause_cnt = 0u;  /* bb_pause_worker calls (each can park the demod up to 400 ms) */
+static u32 g_last_render_pause = 0u;
+static u64 g_last_render_nvcsw = 0ULL, g_last_render_nivcsw = 0ULL;
+static u64 g_prev_ren_dur_us = 0ULL;   /* how long the previous render call itself took (shm writes) */
 static volatile u64 g_bb_wr;          /* defined with the stream ring below */
 static u32 g_auto_ant_idx = 3u;  /* Start on RX1 (0x02), probe all 4 chains on lock */
 static s32 g_finetune_nf = 0;
@@ -1306,9 +1357,20 @@ static void dvr_submit_video(int cvbs_ok, const s8 *bb, u32 nbytes, u32 seq,
     sc6(SYS_futex, (u64)&g_dvr_wr, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
 }
 
+static void render_live_video_band_body(u32 freq_mhz, const char *band_lbl, u32 ch_num,
+                                        s32 sig_db, u32 ant_sel, u32 hsync_score,
+                                        u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes);
 static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_num,
                                    s32 sig_db, u32 ant_sel, u32 hsync_score,
                                    u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes)
+{
+    u64 t0 = now_us();
+    render_live_video_band_body(freq_mhz, band_lbl, ch_num, sig_db, ant_sel, hsync_score, seq, cvbs_ok, bb, nbytes);
+    g_prev_ren_dur_us = now_us() - t0;
+}
+static void render_live_video_band_body(u32 freq_mhz, const char *band_lbl, u32 ch_num,
+                                        s32 sig_db, u32 ant_sel, u32 hsync_score,
+                                        u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes)
 {
     u64 tnow = now_us();
     if (g_last_render_us != 0ULL && tnow - g_last_render_us >= 250000ULL) {
@@ -1323,12 +1385,27 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         gp = buf_u64(gp, (thread_cpu_us() - g_last_render_cpu) / 1000ULL);
         gp = buf_str(gp, " in_kb=");
         gp = buf_u64(gp, (__atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED) - g_last_render_bbwr) >> 10);
+        {   /* off-CPU cause: major faults (paged-out code/data re-read from flash) or a stream pause */
+            u64 mn, mj;
+            thread_faults(&mn, &mj);
+            gp = buf_str(gp, " majflt="); gp = buf_u64(gp, mj - g_last_render_majflt);
+            gp = buf_str(gp, " minflt="); gp = buf_u64(gp, mn - g_last_render_minflt);
+            gp = buf_str(gp, " pauses="); gp = buf_u64(gp, (u64)(__atomic_load_n(&g_pause_cnt, __ATOMIC_RELAXED) - g_last_render_pause));
+            u64 nv, niv;
+            thread_csw(&nv, &niv);
+            gp = buf_str(gp, " nvcsw="); gp = buf_u64(gp, nv - g_last_render_nvcsw);
+            gp = buf_str(gp, " nivcsw="); gp = buf_u64(gp, niv - g_last_render_nivcsw);
+            gp = buf_str(gp, " prev_ren_ms="); gp = buf_u64(gp, g_prev_ren_dur_us / 1000ULL);
+        }
         *gp++ = '\n';
-        sys_write(1, gb, (size_t)(gp - gb));
+        log_out(gb, (size_t)(gp - gb));
     }
     g_last_render_us = tnow;
     g_last_render_cpu = thread_cpu_us();
     g_last_render_bbwr = __atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED);
+    thread_faults(&g_last_render_minflt, &g_last_render_majflt);
+    thread_csw(&g_last_render_nvcsw, &g_last_render_nivcsw);
+    g_last_render_pause = __atomic_load_n(&g_pause_cnt, __ATOMIC_RELAXED);
     if (g_fps_win_us == 0ULL) {
         g_fps_win_us = tnow;
         g_fps_win_cnt = 1u;
@@ -1656,21 +1733,39 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     sc6(SYS_futex, (u64)&g_aux_seq, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
 }
 
+static void aux_kick(void)
+{
+    __atomic_fetch_add(&g_aux_seq, 1u, __ATOMIC_RELEASE);
+    sc6(SYS_futex, (u64)&g_aux_seq, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
+}
 static void aux_worker_main(void)
 {
     sc6(SYS_setpriority, 0, 0, (u64)(s64)4, 0, 0, 0); /* background: never preempt USB3/demod */
     u32 seen = 0u;
     for (;;) {
         u32 seq = __atomic_load_n(&g_aux_seq, __ATOMIC_ACQUIRE);
-        if (seq != seen || __atomic_exchange_n(&g_aux_pending, 0u, __ATOMIC_ACQ_REL)) {
+        int drained = 0;
+        for (;;) {   /* demod log lines first: they are what a blocked write would have delayed */
+            u32 rd = g_log_rd, wr = __atomic_load_n(&g_log_wr, __ATOMIC_ACQUIRE);
+            if (rd == wr) break;
+            u32 off = rd & (LOG_RING_SZ - 1u), n = wr - rd;
+            if (n > LOG_RING_SZ - off) n = LOG_RING_SZ - off;
+            u64 t0 = now_us();
+            sys_write(1, g_log_ring + off, n);
+            u64 dt = now_us() - t0;
+            if (dt > __atomic_load_n(&g_logw_max_us, __ATOMIC_RELAXED)) __atomic_store_n(&g_logw_max_us, dt, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_log_rd, rd + n, __ATOMIC_RELEASE);
+            drained = 1;
+        }
+        if (__atomic_exchange_n(&g_aux_pending, 0u, __ATOMIC_ACQ_REL)) {
             seen = seq;
-            __atomic_store_n(&g_aux_pending, 0u, __ATOMIC_RELAXED);
             write_analog_status_now(__atomic_load_n(&g_aux_link,   __ATOMIC_RELAXED),
                                     __atomic_load_n(&g_aux_dbm,    __ATOMIC_RELAXED),
                                     __atomic_load_n(&g_aux_frames, __ATOMIC_RELAXED),
                                     __atomic_load_n(&g_aux_uptime, __ATOMIC_RELAXED));
             continue;
         }
+        if (drained || seq != seen) { seen = seq; continue; }
         sc6(SYS_futex, (u64)&g_aux_seq, (u64)FUTEX_WAIT_PRIVATE, (u64)seq, 0, 0, 0);
     }
 }
@@ -1713,7 +1808,7 @@ static void apply_rf_gain_idx(int fd, s32 idx)
             lp = buf_str(lp, " tpls=");  lp = buf_u64(lp, res[2]);
             lp = buf_str(lp, " rb=0x");  lp = buf_hex16(lp, res[3]);
             *lp++ = '\n';
-            sys_write(1, lbuf, (size_t)(lp - lbuf));
+            log_out(lbuf, (size_t)(lp - lbuf));
         }
     }
 }
@@ -1734,7 +1829,7 @@ static void request_rf_gain_idx(int fd, s32 idx, int streaming)
     char lbuf[64], *lp = lbuf;
     lp = buf_str(lp, "[sdr] HW RFIC gain -> idx="); lp = buf_u64(lp, (u64)idx);
     lp = buf_str(lp, " (inline)\n");
-    sys_write(1, lbuf, (size_t)(lp - lbuf));
+    log_out(lbuf, (size_t)(lp - lbuf));
 }
 
 static int g_pol_locked    = 0;
@@ -2370,6 +2465,12 @@ static volatile u32   g_pipe_hsync        = 0u;
 static volatile u64   g_pipe_t_start      = 0ULL;
 static volatile u32   g_last_pk_iq        = 0u;
 static u8             g_worker_stack[65536u] __attribute__((aligned(16)));
+static int on_demod_thread(void)
+{
+    if (!__atomic_load_n(&g_aux_ok, __ATOMIC_ACQUIRE)) return 0;
+    const char *sp = (const char *)__builtin_frame_address(0);
+    return sp >= (const char *)g_worker_stack && sp < (const char *)g_worker_stack + sizeof(g_worker_stack);
+}
 
 static __attribute__((naked, noinline)) s64 spawn_worker_thread(void (*fn)(void), void *stack_top, u64 flags)
 {
@@ -2505,7 +2606,7 @@ static int bw20_detect_pair(int fd)
     lp = buf_str(lp, "[bw20] RXDFE ticks/5ms:");
     for (u32 c = 0u; c < 4u; c++) { *lp++ = ' '; lp = buf_u64(lp, (u64)(u32)(b[c] - a[c])); }
     lp = buf_str(lp, live23 ? " -> pair 2/3\n" : (live01 ? " -> pair 0/1\n" : " -> none\n"));
-    sys_write(1, lb, (size_t)(lp - lb));
+    log_out(lb, (size_t)(lp - lb));
     if (!live01 && !live23) return -1;
     g_bw20_base = live23 ? 0u : 2u;
     g_bw20_pair_ok = 1;
@@ -2658,8 +2759,54 @@ static void bb_signal_epoch(int reset_demod)
     futex_wake(&g_bb_wake_seq, 1u);
 }
 
+/* Once a minute: the daemon's own VmRSS / VmLck (mlockall) and the system's MemAvailable (adb cannot read other
+ * pids' status under SELinux; the daemon reads its own). procfs only: no flash I/O. */
+static u32 g_mem_log_n = 0u;
+static const char *mem_field(const char *b, s64 n, const char *key)
+{
+    const int kl = (int)slen(key);
+    for (s64 i = 0; i + kl < n; i++) {
+        if ((i == 0 || b[i - 1] == '\n') && starts_with(b + i, key)) return b + i;
+    }
+    return 0;
+}
+static void mem_copy_field(char **pp, const char *b, s64 n, const char *key)
+{
+    const char *f = mem_field(b, n, key);
+    if (!f) return;
+    char *p = *pp;
+    *p++ = ' ';
+    while (f < b + n && *f != '\n') { if (*f != ' ') *p++ = *f; f++; }
+    *pp = p;
+}
+static void log_mem_line(void)
+{
+    static char rb[4096];
+    char ob[256], *op = ob;
+    op = buf_str(op, "[mem]");
+    s64 fd = sys_open("/proc/self/status", O_RDONLY, 0);
+    if (fd >= 0) {
+        s64 n = sys_read((int)fd, rb, sizeof(rb) - 1);
+        sys_close((int)fd);
+        if (n > 0) { mem_copy_field(&op, rb, n, "VmRSS:"); mem_copy_field(&op, rb, n, "VmLck:"); }
+    }
+    fd = sys_open("/proc/meminfo", O_RDONLY, 0);
+    if (fd >= 0) {
+        s64 n = sys_read((int)fd, rb, sizeof(rb) - 1);
+        sys_close((int)fd);
+        if (n > 0) { mem_copy_field(&op, rb, n, "MemAvailable:"); mem_copy_field(&op, rb, n, "MemFree:"); }
+    } else {
+        op = buf_str(op, " meminfo=denied");
+    }
+    op = buf_str(op, " logw_max_ms="); op = buf_u64(op, __atomic_exchange_n(&g_logw_max_us, 0ULL, __ATOMIC_RELAXED) / 1000ULL);
+    op = buf_str(op, " log_drop="); op = buf_u64(op, (u64)__atomic_load_n(&g_log_drop, __ATOMIC_RELAXED));
+    *op++ = '\n';
+    log_out(ob, (size_t)(op - ob));
+}
+
 static void bb_pause_worker(void)
 {
+    __atomic_fetch_add(&g_pause_cnt, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_bb_pause_req, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_bb_active, 0, __ATOMIC_RELEASE);
     u32 ws = __atomic_load_n(&g_bb_wake_seq, __ATOMIC_RELAXED) + 1u;
@@ -3851,7 +3998,8 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_cp, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
                 *pp++ = '\n';
-                sys_write(1, pb, (size_t)(pp - pb));
+                log_out(pb, (size_t)(pp - pb));
+                if (++g_mem_log_n >= 60u) { g_mem_log_n = 0u; log_mem_line(); }
                 p_fields = p_steps = p_late = p_conc = 0u;
                 for (int i = 0; i < 8; i++) p_err[i] = 0u;
                 p_dec_us = p_ren_us = p_arr_us = 0ULL;
@@ -4023,7 +4171,7 @@ static void dvr_worker_main(void)
                 char m[180], *mp = m;
                 mp = buf_str(mp, "[dvr] recording started: ");
                 mp = buf_str(mp, clip_path); *mp++ = '\n';
-                sys_write(1, m, (size_t)(mp - m));
+                log_out(m, (size_t)(mp - m));
             } else {
                 __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
@@ -4038,7 +4186,7 @@ static void dvr_worker_main(void)
             mp = buf_str(mp, "[dvr] recording saved: ");
             mp = buf_str(mp, clip_path);
             mp = buf_str(mp, " frames="); mp = buf_u64(mp, nframes); *mp++ = '\n';
-            sys_write(1, m, (size_t)(mp - m));
+            log_out(m, (size_t)(mp - m));
         }
 
         if (dfd < 0) {
@@ -4168,6 +4316,18 @@ int c_main(int argc, char **argv)
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-16, 0, 0, 0); /* top USB3 URB reaper priority -> zero Sparrow2 SHARERAM overruns! */
     set_rt_fifo(3); /* short bursts only (<5% CPU): keeps URBs and M7 TX ring flowing above dji_glasses (2) */
     out_str("s2_sdr_daemon online (standalone Analog Source <-> stock DJI O4 Digital)\n");
+    {   /* Keep the daemon's code and static buffers (~13 MiB, mostly rings it touches anyway) resident: under the
+         * goggles' memory pressure (MemAvailable 26-80 MB) a paged-out page of a SCHED_FIFO thread is re-read from
+         * flash behind DJI's I/O, and the demod sat off-CPU for 0.3-0.9 s ([gap] cpu_ms 0). MCL_CURRENT only: with
+         * MCL_FUTURE a later large mmap (bbdump N MiB) would be locked too. */
+        s64 r = sc6(SYS_mlockall, 1 /* MCL_CURRENT */, 0, 0, 0, 0, 0);
+        char mb[64], *mp = mb;
+        mp = buf_str(mp, "[mem] mlockall(MCL_CURRENT) = ");
+        mp = buf_s64(mp, r);
+        *mp++ = '\n';
+        log_out(mb, (size_t)(mp - mb));
+        log_mem_line();
+    }
     int cur_mode = 0;      /* 0=digital, 1=analog */
     u32 cur_freq = 5806u;
     u32 cur_band = 4u;
@@ -4834,7 +4994,7 @@ int c_main(int argc, char **argv)
                             rp = buf_str(rp, "[readmem] "); rp = buf_str(rp, mpath);
                             rp = buf_str(rp, " bytes="); rp = buf_u64(rp, mdone);
                             *rp++ = '\n';
-                            sys_write(1, rb2, (size_t)(rp - rb2));
+                            log_out(rb2, (size_t)(rp - rb2));
                         } else if (starts_with(line, "stalllog")) {
                             /* The hook's DMA stall log (g_diag, pinned at 0x61180000 by s2_ap_hook.ld) */
                             static u32 sl[8 + 16 * 16];
@@ -4849,7 +5009,7 @@ int c_main(int argc, char **argv)
                                 lp = buf_str(lp, " fill_out=");       lp = buf_u64(lp, sl[6]);
                                 lp = buf_str(lp, " rate_q20=");       lp = buf_u64(lp, sl[7]);
                                 *lp++ = '\n';
-                                sys_write(1, lb, (size_t)(lp - lb));
+                                log_out(lb, (size_t)(lp - lb));
                                 for (u32 i = (sl[0] > 16u) ? sl[0] - 16u : 0u; i < sl[0]; i++) {
                                     const u32 *e = &sl[8u + (i & 15u) * 16u];
                                     static const char *const nm[3] = { " rxst=0x", " nf=0x", " ctl=0x" };
@@ -4861,7 +5021,7 @@ int c_main(int argc, char **argv)
                                         lp = buf_hex16(lp, e[2u + k] >> 16); lp = buf_hex16(lp, e[2u + k]);
                                     }
                                     *lp++ = '\n';
-                                    sys_write(1, lb, (size_t)(lp - lb));
+                                    log_out(lb, (size_t)(lp - lb));
                                 }
                             }
                         } else if (starts_with(line, "capture")) {
@@ -4982,7 +5142,7 @@ int c_main(int argc, char **argv)
                             lp = buf_s64(lp, g_ant_scores[i]);
                         }
                         *lp++ = '\n';
-                        sys_write(1, lb, (size_t)(lp - lb));
+                        log_out(lb, (size_t)(lp - lb));
                     }
                     bb_signal_epoch(pipe_pending_reset);
                     pipe_pending_reset = 0;
