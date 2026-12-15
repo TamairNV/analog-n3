@@ -128,7 +128,7 @@ static float level(const gen_t *g, double t)
     return (float)(lvl * (1.0 - low) + low * tip);
 }
 
-typedef struct { int fields, il, par_ok, par_seen; double conc; } run_t;
+typedef struct { int fields, il, par_ok, par_seen; double conc;  int ahead; } run_t;
 
 /* generate n samples, feed through ring + decoder; cb gets each closed field */
 static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *), void *ctx)
@@ -191,6 +191,7 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
         for (int it = 0; it < 64 && cvbs_need(d) <= v.wr; it++) {
             cvbs_out_t o;
             cvbs_step(d, &v, &o);
+            if (cvbs_need(d) > v.wr + (uint64_t)(g->fs / 4)) r.ahead++;   /* the daemon's "[desync]" condition */
             if (o.field_done) {
                 int rows, par;
                 cvbs_field(d, &rows, &par);
@@ -402,6 +403,19 @@ int main(int argc, char **argv)
                    cn[i], r.fields, 100 * r.conc, sd, gsd * 640.0 / (52.6e-6 * g.fs), c.gn);
         }
         return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "dropout")) {         /* long fades to nothing: re-lock attempts on noise */
+        int bad = 0;
+        for (int i = 0; i < 12; i++) {
+            static const double fe[12] = { 300, 370, 440, 510, 97, 131, 53, 77, 211, 41, 160, 29 };
+            static const double fm[12] = { 60, 100, 140, 180, 9, 14, 6, 11, 25, 5, 40, 3 };
+            static const double fc[12] = { -6, -6, -6, -6, 2, 3, 1, 4, 2.5, 0, 3.5, 1.5 };
+            gen_t g = { &CVBS_STD_NTSC_M, 10.24e6, 22, 0.6, 0, 0, 0, 0, fe[i], fm[i], fc[i] };
+            run_t r = run(&g, (long)(1.4 * 10.24e6), NULL, NULL);
+            printf("fades %3.0f ms every %3.0f ms at %4.1f dB: fields %3d desync-ahead %d\n", g.fade_ms, g.fade_every_ms, g.fade_cnr, r.fields, r.ahead);
+            bad += r.ahead;
+        }
+        return bad != 0;
     }
     if (argc > 1 && !strcmp(argv[1], "fade")) {            /* snow from short deep fades vs a clean decode */
         static uint8_t ref[2][640 * 300];

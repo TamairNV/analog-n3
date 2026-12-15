@@ -68,6 +68,13 @@ static inline void m_zero(void *p, uint64_t n)
     for (uint64_t i = n & ~7ULL; i < n; i++) ((uint8_t *)p)[i] = 0;
 }
 
+static inline void m_copy(void *d, const void *s, uint64_t n)   /* n: a multiple of 8, 8-aligned (no libc in the daemon) */
+{
+    uint64_t *w = (uint64_t *)d;
+    const uint64_t *r = (const uint64_t *)s;
+    for (uint64_t i = 0; i < n / 8; i++) w[i] = r[i];
+}
+
 static inline void m_copy32(uint32_t *d, const uint32_t *s, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++) d[i] = s[i];

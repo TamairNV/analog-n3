@@ -226,7 +226,28 @@ static void run_slices(cvbs_t *d, int n, cvbs_slice_fn fn, void *ctx)
 
 static int acquire(cvbs_t *d, const cvbs_view_t *v)
 {
-    if (!cvbs_acquire(d, v)) return 0;
+    /* cvbs_acquire writes the grid (origin at line 0 of the NEW stretch), levels and standard before it can
+     * still fail (no V-sync in the stretch). Re-locking from a lock (slip path) then kept the old field origin
+     * lam0 with the new grid: the decoder asked for samples (time since the lock) ahead, e.g. "[desync] wanted
+     * samples 33670 ms ahead" with gl 0 / lam0 530060 (2026-12-15), and every earlier 7..665 s desync. So a
+     * failed attempt restores what it changed. */
+    const int had = d->have_grid;
+    const double ga = d->ga, gb = d->gb;
+    const int64_t gl = d->gl, lam_meas = d->lam_meas;
+    const int eh_n = d->eh_n, eh_w = d->eh_w;
+    const float tip = d->tip, blank = d->blank, sync_h = d->sync_h;
+    const cvbs_std_t *std = d->std;
+    if (had) { m_copy(d->eh_lam_s, d->eh_lam, sizeof d->eh_lam); m_copy(d->eh_t_s, d->eh_t, sizeof d->eh_t); }
+    if (!cvbs_acquire(d, v)) {
+        if (had) {
+            if (d->std != std) cvbs_set_std(d, std);
+            d->ga = ga; d->gb = gb; d->gl = gl; d->lam_meas = lam_meas;
+            d->eh_n = eh_n; d->eh_w = eh_w;
+            m_copy(d->eh_lam, d->eh_lam_s, sizeof d->eh_lam); m_copy(d->eh_t, d->eh_t_s, sizeof d->eh_t);
+            d->tip = tip; d->blank = blank; d->sync_h = sync_h;
+        }
+        return 0;
+    }
     drop_lines(d);
     for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = 0;
     d->vs_done = 1;                  /* acquisition just measured this field's V-sync */

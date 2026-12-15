@@ -58,6 +58,8 @@ struct cvbs {
     int64_t gl;
     int64_t eh_lam[EH_N];
     double  eh_t[EH_N];
+    int64_t eh_lam_s[EH_N];          /* grid snapshot around a re-lock attempt while locked (acquire) */
+    double  eh_t_s[EH_N];
     int     eh_n, eh_w;
     int64_t lam_meas;                /* lines < lam_meas already measured */
 
