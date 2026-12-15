@@ -2253,9 +2253,12 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
      * (uniform noise across all 16 ring slices, 0 holes / 0 slips over 2+ min DUAL2+3) and
      * avoids the ~0.7 holes/s mid-epoch snaps caused by the old 3.60 ms (0x0006c000) ring. */
 #ifdef ENABLE_CP_OFFLOAD
+    /* The 9.30 ms ring is proven only with the seize fix live (daemon flag 131072): without it the stock
+     * RXDFE reaches 0x7330d000+ within 3-4 s, so the CP keeps the old 3.60 ms ring below that. */
+    const int      cp_small_ring = (use_cp && !(flags & 131072u)) ? 1 : 0;
     const uint32_t ring_base = use_cp ? 0x732a0000u
                                       : (ring_lk ? LK_SRAM_RING_BASE : 0x732a0000u);
-    const uint32_t ring_len  = use_cp ? 0x00117000u
+    const uint32_t ring_len  = use_cp ? (cp_small_ring ? 0x0006c000u : 0x00117000u)
                                       : (ring_lk ? LK_SRAM_RING_LEN : 0x00117000u);
 #else
     const uint32_t ring_base = ring_lk ? LK_SRAM_RING_BASE : 0x732a0000u;
@@ -2268,7 +2271,11 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const uint32_t expected_ctl   = 1u | (1u << 8) | (ant_mask << 16);
     const uint32_t warm_key       = expected_ctl | ((uint32_t)decim2_bw << 31) |
                                     ((uint32_t)decim32_clr << 30) | ((uint32_t)use_cp << 29) |
-                                    ((uint32_t)wide_lag2 << 28) | ((uint32_t)ring_lk << 27);
+                                    ((uint32_t)wide_lag2 << 28) | ((uint32_t)ring_lk << 27)
+#ifdef ENABLE_CP_OFFLOAD
+                                    | ((uint32_t)cp_small_ring << 26)   /* a ring change must start cold */
+#endif
+                                    ;
 
     uint32_t rd_off      = 0u;
     uint32_t prev_wr     = 0u;

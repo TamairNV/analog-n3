@@ -284,6 +284,46 @@ static void set_rt_fifo(int prio)
         (u64)&p, 0, 0, 0);
 }
 
+/* SCHED_FIFO with a CPU budget, for the demod and its row helpers. On the N3 (load average 12-18 from DJI
+ * services) CFS left the decode waiting for a CPU: dec_us 6.6 -> 14 ms and render 15x slower (t37 vs t38,
+ * 2026-12-15). But the N3 kernel's RTMON kills (signal 37) an RT thread that runs ~950 ms of a second, as the
+ * demod did on unlocked snow. So each thread checks its own CPU time (at most every 50 ms) and runs CFS nice -15
+ * for the rest of a 1 s window once it has used 700 ms of it; a normal 60 fps decode uses ~400 ms/s. */
+static volatile u32 g_rt_budget_drops = 0u;
+struct rt_budget { u64 win_t0, win_cpu0, last_chk; int rt, prio; };
+static u64 thread_cpu_us(void)
+{
+    struct timespec ts = {0, 0};
+    sc6(SYS_clock_gettime, 3 /* CLOCK_THREAD_CPUTIME_ID */, (u64)&ts, 0, 0, 0, 0);
+    return (u64)ts.tv_sec * 1000000ULL + (u64)ts.tv_nsec / 1000ULL;
+}
+static void rt_budget_init(struct rt_budget *b, int prio)
+{
+    b->prio = prio;
+    b->win_t0 = b->last_chk = now_us();
+    b->win_cpu0 = thread_cpu_us();
+    sc6(SYS_setpriority, 0, 0, (u64)(s64)-15, 0, 0, 0);   /* the CFS level while over budget */
+    set_rt_fifo(prio);
+    b->rt = 1;
+}
+static void rt_budget_tick(struct rt_budget *b)
+{
+    const u64 t = now_us();
+    if (t - b->last_chk < 50000ULL) return;
+    b->last_chk = t;
+    const u64 c = thread_cpu_us();
+    if (t - b->win_t0 >= 1000000ULL) {
+        b->win_t0 = t;
+        b->win_cpu0 = c;
+        if (!b->rt) { set_rt_fifo(b->prio); b->rt = 1; }
+    } else if (b->rt && c - b->win_cpu0 > 700000ULL) {
+        int p0 = 0;
+        sc6(SYS_sched_setscheduler, 0, 0u /* SCHED_OTHER */ | 0x40000000u, (u64)&p0, 0, 0, 0);
+        b->rt = 0;
+        __atomic_add_fetch(&g_rt_budget_drops, 1u, __ATOMIC_RELAXED);
+    }
+}
+
 static char *buf_str(char *p, const char *s) { while (*s) *p++ = *s++; *p = 0; return p; }
 static char *buf_u64(char *p, u64 v)
 {
@@ -2411,6 +2451,7 @@ static volatile u32 g_dcfit = 1u;  /* N3: on (640/640 clean strips measured with
  * again, because the N3 L1C takes a new bandwidth only at a tune. */
 #define FM_FLAG_WIDE20  32768u
 #define FM_FLAG_RING_LK 65536u   /* RXDFE ring in AP LK-SRAM 0x61100000 (512 KiB, 1 antenna) */
+#define FM_FLAG_SEIZE_LIVE 131072u /* the seize fix (or zero-seize stub) is live: the CP may use the 9.30 ms ring */
 static volatile int g_ring_lk = 1;      /* 1 = LK-SRAM ring (set-ringlk 0|1); default since 2026-12-12 */
 static int g_bw_applied = 4;            /* bandwidth code of the last setup (4 = 10 MHz, 5 = 20 MHz) */
 static u32 g_bw20_base = 0u;            /* asel base of the RXDFE pair that ticks at bw=5: 0 = 2/3, 2 = 0/1 */
@@ -3289,11 +3330,13 @@ static void spec_discard(int fd)
 
 static void par_helper_loop(int id)
 {
-    /* High-priority CFS (nice -15), NOT SCHED_FIFO: DJI's N3 kernel RTMON / rt_throttle sends
-     * SIG 37 (fatal) to any RT thread hitting 950 ms/s per-CPU quota (observed on unlocked snow). */
-    sc6(SYS_setpriority, 0, 0, (u64)(s64)-15, 0, 0, 0);
+    /* SCHED_FIFO 2 under a CPU budget (rt_budget_tick): DJI's N3 kernel RTMON sends signal 37 (fatal) to an
+     * RT thread hitting ~950 ms/s (seen on unlocked snow); plain CFS made the render 15x slower. */
+    struct rt_budget rb;
+    rt_budget_init(&rb, 2);
     u32 seen = 0u;
     for (;;) {
+        rt_budget_tick(&rb);
         u32 g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
         if (g == seen) {
             /* stay hot ~100 us: the next parfor of the strip follows within that, so no futex sleep/wake per dispatch */
@@ -3542,11 +3585,12 @@ static void demod_worker_main(void)
     u64 p_q_us = 0ULL;   /* stream ahead of the decoder when it starts the closing step */
     u64 step_need = 0ULL;
 
-    /* High-priority CFS (nice -15), NOT SCHED_FIFO: keeps <8 ms decode across all 4 cores
-     * without ever triggering DJI's RTMON / rt_throttle SIG 37 watchdog during sustained snow. */
-    sc6(SYS_setpriority, 0, 0, (u64)(s64)-15, 0, 0, 0);
+    /* SCHED_FIFO 2 below the USB3 reaper (3), under a CPU budget: see rt_budget_tick */
+    struct rt_budget rb;
+    rt_budget_init(&rb, 2);
 
     for (;;) {
+        rt_budget_tick(&rb);
         if (__atomic_load_n(&g_bb_pause_req, __ATOMIC_ACQUIRE) ||
             !__atomic_load_n(&g_bb_active, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&g_bb_paused, 1u, __ATOMIC_RELEASE);
@@ -3766,6 +3810,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " ant="); pp = buf_str(pp, ant_chain_name(cur_chain));
                 pp = buf_str(pp, " fps="); pp = buf_u64(pp, (u64)g_live_fps);
                 pp = buf_str(pp, " dec_us="); pp = buf_u64(pp, p_dec_us / p_fields);
+                pp = buf_str(pp, " rtdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_rt_budget_drops, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " steps="); pp = buf_u64(pp, (u64)p_steps);
                 pp = buf_str(pp, " par="); pp = buf_u64(pp, (u64)g_par_calls); pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)g_par_disp);
                 pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)g_par_ok);
@@ -4874,6 +4919,7 @@ int c_main(int argc, char **argv)
                 }
             }
             if (g_ring_lk && !cp_on && asel < 4u) fm_flags |= FM_FLAG_RING_LK;
+            if (cp_on && (g_seize_on || g_seize_stub)) fm_flags |= FM_FLAG_SEIZE_LIVE;
             if (!is_probe && g_gapfill) fm_flags |= FM_FLAG_GAP_FILL;
             /* CP: the AP-side circle fit runs on uncached SHARERAM and holds back 4096 samples per job: ~2x the
              * M7 lag and half the CP overruns (2026-12-14, OpenN3Display defaults it off too) */
