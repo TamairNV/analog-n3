@@ -22,6 +22,7 @@ typedef struct {
     double long_hole_at_ms, long_hole_ms;   /* one long gap (radio or USB outage), 0 = none */
     double fade_every_ms, fade_ms, fade_cnr;   /* short deep fades (multipath in flight), 0 = none */
     double sync_codes, blank_codes;            /* 0 = 22 / -29; N3 radio: 50 / -34 (white near +127: wraps) */
+    double zero_every_us;                      /* demod dead-zone runs of exact 0 (8..48 samples), 0 = none */
 } gen_t;
 
 static const float BARS[8][3] = { {.75f,.75f,.75f}, {.75f,.75f,0}, {0,.75f,.75f}, {0,.75f,0},
@@ -158,6 +159,17 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
             pi_ = i; pq_ = q;
         }
         long c = lround(code);
+        if (g->zero_every_us > 0) {
+            static long zr = 0, znext = 0;
+            if (k == 0) { zr = 0; znext = (long)(g->zero_every_us * 1e-6 * g->fs); }
+            if (zr > 0) { zr--; c = 0; }
+            else if (k >= znext) {
+                seed = seed * 1103515245u + 12345u;
+                zr = 8 + (long)((seed >> 16) % 41u);
+                znext = k + (long)(g->zero_every_us * 1e-6 * g->fs * (0.5 + ((seed >> 8) & 255) / 256.0));
+                c = 0;
+            }
+        }
         if (g->sync_codes > 0) sig[k] = (int8_t)(uint8_t)(c & 255);   /* FM phase: wraps like the radio */
         else sig[k] = (int8_t)(c < -127 ? -127 : (c > 127 ? 127 : c));
     }
@@ -456,6 +468,14 @@ int main(int argc, char **argv)
         gen_t g0 = { &CVBS_STD_NTSC_M, 10.24e6, 0, 0.6, 0, 0 };
         fc.ref = ref; fc.mode = 0;
         run(&g0, (long)(0.25 * 10.24e6), fade_cb, &fc);
+        for (int z = 0; z < 3; z++) {                       /* dead-zone zero runs (no fades) */
+            const double ze[3] = { 1400, 300, 80 };
+            gen_t g = { &CVBS_STD_NTSC_M, 10.24e6, 22, 0.6, 0, 0, 0, 0, 0, 0, 0, 0, 0, ze[z] };
+            fc.mode = 1; fc.snow = 0; fc.err = 0; fc.n = 0;
+            run_t r = run(&g, (long)(0.6 * 10.24e6), fade_cb, &fc);
+            printf("zero runs every %4.0f us: fields %2d conc %5.1f%%  snow px %6.3f%%  mean err %5.2f\n",
+                   ze[z], r.fields, 100 * r.conc, fc.n ? 100.0 * fc.snow / fc.n : 0, fc.n ? fc.err / fc.n : 0);
+        }
         const double fl[][3] = { { 0, 0, 0 }, { 40, 2, 4 }, { 40, 3, 2 }, { 25, 4, 0.5 }, { 60, 1.5, 3 } };
         for (int i = 0; i < 5; i++) {
             gen_t g = { &CVBS_STD_NTSC_M, 10.24e6, 22, 0.6, 0, 0, 0, 0, fl[i][0], fl[i][1], fl[i][2] };

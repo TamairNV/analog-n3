@@ -179,6 +179,9 @@ static void meas_slice(int i0, int i1, int sl, void *ctx)
 #ifndef NZ_REL
 #define NZ_REL 3.0f      /* x typical */
 #endif
+#ifndef FLAT_HIDE
+#define FLAT_HIDE 320    /* bridged dead-zone samples (~31 us, half a line) above which the line is hidden instead (64: 4-5 % rows held) */
+#endif
 static float line_nz(const cvbs_t *d, int64_t lam)
 {
     const int s = (int)(lam & (NAL - 1));
@@ -207,7 +210,7 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
         int r = j->r0 + i;
         int64_t lam = row_lam(d, r);
         const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
-        if (a->lam == lam && a->ok && !noise_burst(d, lam)) {
+        if (a->lam == lam && a->ok && !noise_burst(d, lam) && (d->cfg.no_nzhide || a->nflat < FLAT_HIDE)) {
             const int p = d->par & 1;
             cvbs_line_render(d, lam, &d->rowc[r], &d->scr[sl & (NSL - 1)], d->fb + r * CVBS_W,
                              d->cfg.no_tnr ? 0 : d->yh[p] + r * CVBS_W, d->yh_ok[p]);
