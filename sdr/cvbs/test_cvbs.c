@@ -229,7 +229,7 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
 
 typedef struct { const gen_t *g; int checked; double bar_err, grad_err, step_x; int nstep; double cgain, chue; int nc; double js, jss; int jn, jtorn; double gs, gss; int gn; double osd_c; int osd_n; double tex_c; int tex_n; } chk_t;
 
-typedef struct { long n, dark; double sum_hi; long nhi; } bright_ctx_t;
+typedef struct { long n, dark; double sum_hi; long nhi; double sat; } bright_ctx_t;
 static void bright_cb(const cvbs_t *d, int idx, void *ctx)
 {
     bright_ctx_t *b = (bright_ctx_t *)ctx;
@@ -241,6 +241,11 @@ static void bright_cb(const cvbs_t *d, int idx, void *ctx)
             uint32_t p = fb[y * 640 + x];
             int Y = (int)(0.299 * (p >> 16 & 255) + 0.587 * (p >> 8 & 255) + 0.114 * (p & 255));
             b->n++; b->dark += Y < 180; b->sum_hi += Y; b->nhi++;
+            {   /* false colour (the wrap's chroma-band garbage read as colour: magenta blotches in the DVR) */
+                const double r = (p >> 16 & 255), gg = (p >> 8 & 255), bb = (p & 255);
+                const double mx = r > gg ? (r > bb ? r : bb) : (gg > bb ? gg : bb), mn = r < gg ? (r < bb ? r : bb) : (gg < bb ? gg : bb);
+                b->sat += (mx - mn) / 255.0;
+            }
         }
 }
 
@@ -441,10 +446,10 @@ int main(int argc, char **argv)
         for (int i = 0; i < 3; i++) {
             gen_t g = { &CVBS_STD_NTSC_M, 10.24e6, cn[i], 0.6, 0, 3 };
             g.sync_codes = 50; g.blank_codes = -34;
-            static bright_ctx_t bc; bc.n = bc.dark = 0; bc.sum_hi = 0; bc.nhi = 0;
+            static bright_ctx_t bc; bc.n = bc.dark = 0; bc.sum_hi = 0; bc.nhi = 0; bc.sat = 0;
             run_t r = run(&g, (long)(0.4 * 10.24e6), bright_cb, &bc);
-            printf("CNR %4.1f fields %2d: >100 IRE area: dark garbage %.3f%%, mean Y %.1f\n", cn[i], r.fields,
-                   bc.n ? 100.0 * bc.dark / bc.n : 0, bc.nhi ? bc.sum_hi / bc.nhi : 0);
+            printf("CNR %4.1f fields %2d: >100 IRE area: dark garbage %.3f%%, mean Y %.1f, false colour %.3f\n", cn[i], r.fields,
+                   bc.n ? 100.0 * bc.dark / bc.n : 0, bc.nhi ? bc.sum_hi / bc.nhi : 0, bc.n ? bc.sat / bc.n : 0);
             bad += bc.n && bc.dark * 100 > bc.n;
         }
         return bad != 0;
