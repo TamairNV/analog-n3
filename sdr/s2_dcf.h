@@ -142,10 +142,10 @@ static uint32_t dcf_off(uint32_t w, int32_t cx, int32_t cy, uint32_t r2)
 static __attribute__((noinline)) uint32_t dcf_find_step(const uint32_t *src, uint32_t ws, uint32_t n_samps,
                                                         int32_t cx, int32_t cy, uint32_t r2)
 {
-    for (uint32_t k = 0u; k < n_samps; k += 16u) {
+    for (uint32_t k = 0u; k < n_samps; k += 8u) {
         if (!dcf_off(src[k * ws], cx, cy, r2)) continue;
         uint32_t more = 0u, seen = 0u;
-        for (uint32_t j = k + 16u; j < n_samps && seen < 4u; j += 16u, seen++)
+        for (uint32_t j = k + 8u; j < n_samps && seen < 4u; j += 8u, seen++)
             more += dcf_off(src[j * ws], cx, cy, r2);
         if (more >= 3u || (seen < 4u && more == seen)) return (k >= 8u) ? k - 8u : 0u;
     }
@@ -247,7 +247,17 @@ static __attribute__((noinline)) uint32_t dcf_update(
                     *io_dc_i_q10 = lx << 10;
                     *io_dc_q_q10 = ly << 10;
                     stepped = 1u;
+                } else if (nbad >= 4u && n < DCF_BLOCK) {
+                    /* Radius changed (AGC step or fade) without DC moving: clear r2 so next block re-locks */
+                    r2 = 0u;
                 }
+            } else if (nbad >= 4u) {
+                /* Step already active at chunk start and dcf_fit_raw could not solve (small
+                 * remainder chunk < ~350 samples, ANT-B without o_cut, or slow-rotating arc):
+                 * clear r2 and re-open the gate so the next block fits instead of deadlocking
+                 * on the old circle until the next 1 ms subframe. */
+                have = 0u;
+                stepped = 1u;
             }
         }
         if (stepped) {

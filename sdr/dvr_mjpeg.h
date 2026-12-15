@@ -144,7 +144,7 @@ typedef struct {
     dvr_u8 *buf;
     dvr_u32 cap;
     dvr_u32 pos;
-    dvr_u32 bitbuf;
+    dvr_u64 bitbuf;
     int     bitcnt;
 } dvr_bw_t;
 
@@ -159,64 +159,90 @@ static inline void dvr_put_u16be(dvr_bw_t *w, dvr_u16 v)
     dvr_put_byte(w, (dvr_u8)(v & 0xffu));
 }
 
+static inline void dvr_emit_bits_flush(dvr_bw_t *w)
+{
+    dvr_u64 bb = w->bitbuf;
+    int bc = w->bitcnt;
+    dvr_u8 *buf = w->buf;
+    dvr_u32 pos = w->pos;
+    dvr_u32 lim = (w->cap > 16u) ? (w->cap - 16u) : 0u;
+    if (pos < lim) {
+        while (bc >= 8) {
+            bc -= 8;
+            dvr_u8 b = (dvr_u8)((bb >> bc) & 0xffu);
+            buf[pos++] = b;
+            if (__builtin_expect(b == 0xffu, 0)) buf[pos++] = 0x00u;
+        }
+    } else {
+        while (bc >= 8) {
+            bc -= 8;
+            dvr_u8 b = (dvr_u8)((bb >> bc) & 0xffu);
+            if (pos < w->cap) buf[pos++] = b;
+            if (b == 0xffu && pos < w->cap) buf[pos++] = 0x00u;
+        }
+    }
+    w->pos = pos;
+    w->bitbuf = bb;
+    w->bitcnt = bc;
+}
+
 static inline void dvr_put_bits(dvr_bw_t *w, dvr_u32 code, int nbits)
 {
-    w->bitbuf = (w->bitbuf << nbits) | (code & ((1u << nbits) - 1u));
+    w->bitbuf = (w->bitbuf << nbits) | ((dvr_u64)code & ((1ULL << nbits) - 1ULL));
     w->bitcnt += nbits;
-    while (w->bitcnt >= 8) {
-        w->bitcnt -= 8;
-        dvr_u8 b = (dvr_u8)((w->bitbuf >> w->bitcnt) & 0xffu);
-        dvr_put_byte(w, b);
-        if (b == 0xffu) dvr_put_byte(w, 0x00u); /* JPEG byte stuffing */
-    }
+    if (w->bitcnt >= 32) dvr_emit_bits_flush(w);
 }
 
 static inline void dvr_flush_bits(dvr_bw_t *w)
 {
+    dvr_emit_bits_flush(w);
     if (w->bitcnt > 0) {
         int pad = 8 - w->bitcnt;
-        dvr_put_bits(w, (1u << pad) - 1u, pad);
+        w->bitbuf = (w->bitbuf << pad) | ((1ULL << pad) - 1ULL);
+        w->bitcnt += pad;
+        dvr_emit_bits_flush(w);
     }
 }
 
 static inline int dvr_cat_bits(dvr_s32 v, dvr_u32 *out_bits)
 {
-    dvr_s32 a = v < 0 ? -v : v;
-    int n = 0;
-    while (a > 0) { a >>= 1; n++; }
+    if (v == 0) { *out_bits = 0u; return 0; }
+    dvr_u32 a = (v < 0) ? (dvr_u32)(-v) : (dvr_u32)v;
+    int n = 32 - __builtin_clz(a);
     *out_bits = (v < 0) ? (dvr_u32)(v + ((1 << n) - 1)) : (dvr_u32)v;
     return n;
 }
 
-/* Integer Loeffler 1D 8-point DCT (Q13 constants, scaled by sqrt(8)).
- * Separable 2D application yields exact 8x standard orthonormal DCT. */
-static void dvr_fdct_1d(dvr_s32 *d, int stride)
+typedef dvr_s32 dvr_v4s32 __attribute__((vector_size(16)));
+
+/* Vectorized 4-column-at-a-time Loeffler 8-point DCT (exact bit-for-bit match to scalar Q13).
+ * Compiles to ARM64 NEON 4x32-bit SIMD with zero headers (-nostdinc safe). */
+static inline void dvr_fdct_8v4(dvr_v4s32 *r0, dvr_v4s32 *r1, dvr_v4s32 *r2, dvr_v4s32 *r3,
+                                dvr_v4s32 *r4, dvr_v4s32 *r5, dvr_v4s32 *r6, dvr_v4s32 *r7)
 {
-    dvr_s32 x0 = d[0 * stride], x1 = d[1 * stride], x2 = d[2 * stride], x3 = d[3 * stride];
-    dvr_s32 x4 = d[4 * stride], x5 = d[5 * stride], x6 = d[6 * stride], x7 = d[7 * stride];
+    dvr_v4s32 x0 = *r0, x1 = *r1, x2 = *r2, x3 = *r3;
+    dvr_v4s32 x4 = *r4, x5 = *r5, x6 = *r6, x7 = *r7;
 
-    dvr_s32 t0 = x0 + x7, t7 = x0 - x7;
-    dvr_s32 t1 = x1 + x6, t6 = x1 - x6;
-    dvr_s32 t2 = x2 + x5, t5 = x2 - x5;
-    dvr_s32 t3 = x3 + x4, t4 = x3 - x4;
+    dvr_v4s32 t0 = x0 + x7, t7 = x0 - x7;
+    dvr_v4s32 t1 = x1 + x6, t6 = x1 - x6;
+    dvr_v4s32 t2 = x2 + x5, t5 = x2 - x5;
+    dvr_v4s32 t3 = x3 + x4, t4 = x3 - x4;
 
-    /* Even part */
-    dvr_s32 t10 = t0 + t3, t13 = t0 - t3;
-    dvr_s32 t11 = t1 + t2, t12 = t1 - t2;
+    dvr_v4s32 t10 = t0 + t3, t13 = t0 - t3;
+    dvr_v4s32 t11 = t1 + t2, t12 = t1 - t2;
 
-    d[0 * stride] = t10 + t11;
-    d[4 * stride] = t10 - t11;
+    *r0 = t10 + t11;
+    *r4 = t10 - t11;
 
-    dvr_s32 z1 = ((t12 + t13) * 4433) >> 13; /* cos(3pi/8) * sqrt(2) */
-    d[2 * stride] = z1 + ((t13 * 6270) >> 13);
-    d[6 * stride] = z1 - ((t12 * 15137) >> 13);
+    dvr_v4s32 z1 = ((t12 + t13) * 4433) >> 13;
+    *r2 = z1 + ((t13 * 6270) >> 13);
+    *r6 = z1 - ((t12 * 15137) >> 13);
 
-    /* Odd part */
-    dvr_s32 z2 = t4 + t7;
-    dvr_s32 z3 = t5 + t6;
-    dvr_s32 z4 = t4 + t6;
-    dvr_s32 z5 = t5 + t7;
-    dvr_s32 z6 = ((z4 + z5) * 9633) >> 13;
+    dvr_v4s32 z2 = t4 + t7;
+    dvr_v4s32 z3 = t5 + t6;
+    dvr_v4s32 z4 = t4 + t6;
+    dvr_v4s32 z5 = t5 + t7;
+    dvr_v4s32 z6 = ((z4 + z5) * 9633) >> 13;
 
     t4 = (t4 * 2446) >> 13;
     t5 = (t5 * 16819) >> 13;
@@ -230,47 +256,85 @@ static void dvr_fdct_1d(dvr_s32 *d, int stride)
     z4 += z6;
     z5 += z6;
 
-    d[7 * stride] = t4 + z2 + z4;
-    d[5 * stride] = t5 + z3 + z5;
-    d[3 * stride] = t6 + z3 + z4;
-    d[1 * stride] = t7 + z2 + z5;
+    *r7 = t4 + z2 + z4;
+    *r5 = t5 + z3 + z5;
+    *r3 = t6 + z3 + z4;
+    *r1 = t7 + z2 + z5;
+}
+
+static inline void dvr_tr4x4(dvr_v4s32 a0, dvr_v4s32 a1, dvr_v4s32 a2, dvr_v4s32 a3,
+                             dvr_v4s32 *b0, dvr_v4s32 *b1, dvr_v4s32 *b2, dvr_v4s32 *b3)
+{
+    dvr_v4s32 t0 = { a0[0], a1[0], a0[2], a1[2] };
+    dvr_v4s32 t1 = { a0[1], a1[1], a0[3], a1[3] };
+    dvr_v4s32 t2 = { a2[0], a3[0], a2[2], a3[2] };
+    dvr_v4s32 t3 = { a2[1], a3[1], a2[3], a3[3] };
+    *b0 = (dvr_v4s32){ t0[0], t0[1], t2[0], t2[1] };
+    *b1 = (dvr_v4s32){ t1[0], t1[1], t3[0], t3[1] };
+    *b2 = (dvr_v4s32){ t0[2], t0[3], t2[2], t2[3] };
+    *b3 = (dvr_v4s32){ t1[2], t1[3], t3[2], t3[3] };
+}
+
+static inline void dvr_fdct_2d(dvr_s32 blk[64])
+{
+    dvr_v4s32 *v = (dvr_v4s32 *)blk;
+    /* Pass 1: 8 columns (2 groups of 4 columns) */
+    dvr_fdct_8v4(&v[0], &v[2], &v[4], &v[6], &v[8], &v[10], &v[12], &v[14]);
+    dvr_fdct_8v4(&v[1], &v[3], &v[5], &v[7], &v[9], &v[11], &v[13], &v[15]);
+    /* In-register 8x8 transpose via four 4x4 transposes */
+    dvr_v4s32 tl0, tl1, tl2, tl3, tr0, tr1, tr2, tr3;
+    dvr_v4s32 bl0, bl1, bl2, bl3, br0, br1, br2, br3;
+    dvr_tr4x4(v[0], v[2], v[4], v[6], &tl0, &tl1, &tl2, &tl3);
+    dvr_tr4x4(v[1], v[3], v[5], v[7], &tr0, &tr1, &tr2, &tr3);
+    dvr_tr4x4(v[8], v[10], v[12], v[14], &bl0, &bl1, &bl2, &bl3);
+    dvr_tr4x4(v[9], v[11], v[13], v[15], &br0, &br1, &br2, &br3);
+    /* Pass 2: 8 rows (now columns of the transposed matrix!) */
+    dvr_fdct_8v4(&tl0, &tl1, &tl2, &tl3, &tr0, &tr1, &tr2, &tr3);
+    dvr_fdct_8v4(&bl0, &bl1, &bl2, &bl3, &br0, &br1, &br2, &br3);
+    /* Transpose back to row-major for standard zigzag */
+    dvr_tr4x4(tl0, tl1, tl2, tl3, &v[0], &v[2], &v[4], &v[6]);
+    dvr_tr4x4(bl0, bl1, bl2, bl3, &v[1], &v[3], &v[5], &v[7]);
+    dvr_tr4x4(tr0, tr1, tr2, tr3, &v[8], &v[10], &v[12], &v[14]);
+    dvr_tr4x4(br0, br1, br2, br3, &v[9], &v[11], &v[13], &v[15]);
 }
 
 static void dvr_encode_block(dvr_bw_t *w, dvr_s32 blk[64], dvr_s32 *prev_dc,
                              const dvr_s32 qinv[64],
                              const dvr_huff_t *dc_h, const dvr_huff_t *ac_h)
 {
-    for (int r = 0; r < 8; r++) dvr_fdct_1d(blk + r * 8, 1);
-    for (int c = 0; c < 8; c++) dvr_fdct_1d(blk + c, 8);
+    dvr_fdct_2d(blk);
 
-    dvr_s32 zz[64];
-    for (int i = 0; i < 64; i++) {
-        dvr_s32 v = blk[DVR_ZIGZAG[i]];
-        dvr_s32 q = qinv[DVR_ZIGZAG[i]];
-        /* Symmetric rounding division by (8 * qt) */
-        if (v >= 0) zz[i] = (v * q + 16384) >> 15;
-        else        zz[i] = -(((-v) * q + 16384) >> 15);
+    /* Vectorized symmetric quantization in-place (16 SIMD ops instead of 64 branches!) */
+    dvr_v4s32 *bv = (dvr_v4s32 *)blk;
+    const dvr_v4s32 *qv = (const dvr_v4s32 *)qinv;
+    for (int i = 0; i < 16; i++) {
+        dvr_v4s32 x = bv[i];
+        dvr_v4s32 neg = x >> 31;                   /* -1 if negative, 0 if >= 0 */
+        dvr_v4s32 ax = (x ^ neg) - neg;            /* |x| */
+        dvr_v4s32 qx = (ax * qv[i] + 16384) >> 15;
+        bv[i] = (qx ^ neg) - neg;                  /* restore sign */
     }
 
     /* DC coefficient */
-    dvr_s32 diff = zz[0] - *prev_dc;
-    *prev_dc = zz[0];
+    dvr_s32 dc0 = blk[0];
+    dvr_s32 diff = dc0 - *prev_dc;
+    *prev_dc = dc0;
     dvr_u32 bits = 0;
     int cat = dvr_cat_bits(diff, &bits);
     if (cat > 11) cat = 11;
     dvr_put_bits(w, dc_h->code[cat], dc_h->len[cat]);
     if (cat > 0) dvr_put_bits(w, bits, cat);
 
-    /* AC coefficients */
+    /* AC coefficients (direct zigzag lookup, single pass without zz[] copy!) */
     int last = 63;
-    while (last > 0 && zz[last] == 0) last--;
+    while (last > 0 && blk[DVR_ZIGZAG[last]] == 0) last--;
     if (last == 0) {
         dvr_put_bits(w, ac_h->code[0x00], ac_h->len[0x00]); /* EOB */
         return;
     }
     int zrun = 0;
     for (int i = 1; i <= last; i++) {
-        dvr_s32 v = zz[i];
+        dvr_s32 v = blk[DVR_ZIGZAG[i]];
         if (v == 0) {
             zrun++;
             continue;
@@ -289,6 +353,20 @@ static void dvr_encode_block(dvr_bw_t *w, dvr_s32 blk[64], dvr_s32 *prev_dc,
     if (last < 63) {
         dvr_put_bits(w, ac_h->code[0x00], ac_h->len[0x00]); /* EOB */
     }
+}
+
+/* Fast-path emitter for a solid-black block (e.g., 4:3 pillarbox bars): DC = target_dc, all AC = 0 */
+static inline void dvr_encode_dc_only(dvr_bw_t *w, dvr_s32 dc0, dvr_s32 *prev_dc,
+                                      const dvr_huff_t *dc_h, const dvr_huff_t *ac_h)
+{
+    dvr_s32 diff = dc0 - *prev_dc;
+    *prev_dc = dc0;
+    dvr_u32 bits = 0;
+    int cat = dvr_cat_bits(diff, &bits);
+    if (cat > 11) cat = 11;
+    dvr_put_bits(w, dc_h->code[cat], dc_h->len[cat]);
+    if (cat > 0) dvr_put_bits(w, bits, cat);
+    dvr_put_bits(w, ac_h->code[0x00], ac_h->len[0x00]); /* EOB */
 }
 
 static void dvr_write_dht(dvr_bw_t *w, dvr_u8 tc_th, const dvr_u8 bits[16],
@@ -356,38 +434,67 @@ static dvr_u32 dvr_encode_jpeg_argb(const dvr_u32 *argb, dvr_u32 width, dvr_u32 
 
     /* 16x16 MCUs (Y0, Y1, Y2, Y3, Cb, Cr) */
     dvr_s32 dc_y = 0, dc_cb = 0, dc_cr = 0;
-    dvr_s32 yb[4][64], cb[64], cr[64];
+    dvr_s32 yb[4][64] __attribute__((aligned(16)));
+    dvr_s32 cb[64]    __attribute__((aligned(16)));
+    dvr_s32 cr[64]    __attribute__((aligned(16)));
+    /* Quantized DC value of a pure black 8x8 block (all pixels Y=-128 -> FDCT[0]=-8192) */
+    const dvr_s32 blk_y_dc = -((8192 * g_dvr_tbl.qinv_y[0] + 16384) >> 15);
 
     for (dvr_u32 my = 0; my < height; my += 16u) {
+        const int full_h = (my + 16u <= height);
         for (dvr_u32 mx = 0; mx < width; mx += 16u) {
-            for (int i = 0; i < 64; i++) { cb[i] = 0; cr[i] = 0; }
-            for (dvr_u32 dy = 0; dy < 16u; dy++) {
-                dvr_u32 py = my + dy;
-                if (py >= height) py = height - 1u;
-                const dvr_u32 *row = argb + py * width;
-                dvr_u32 by_row = (dy >= 8u) ? 2u : 0u;
-                dvr_u32 sy = (dy & 7u) * 8u;
-                dvr_u32 cy_row = (dy >> 1) * 8u;
-                for (dvr_u32 dx = 0; dx < 16u; dx++) {
-                    dvr_u32 px = mx + dx;
-                    if (px >= width) px = width - 1u;
-                    dvr_u32 p = row[px];
-                    dvr_s32 r = (dvr_s32)((p >> 16) & 0xffu);
-                    dvr_s32 g = (dvr_s32)((p >> 8)  & 0xffu);
-                    dvr_s32 b = (dvr_s32)(p & 0xffu);
-                    dvr_s32 yv  = ((77 * r + 150 * g + 29 * b + 128) >> 8) - 128;
-                    dvr_s32 cbv = ((-43 * r - 85 * g + 128 * b + 128) >> 8);
-                    dvr_s32 crv = ((128 * r - 107 * g - 21 * b + 128) >> 8);
-                    dvr_u32 bi = by_row + ((dx >= 8u) ? 1u : 0u);
-                    yb[bi][sy + (dx & 7u)] = yv;
-                    dvr_u32 ci = cy_row + (dx >> 1);
-                    cb[ci] += cbv;
-                    cr[ci] += crv;
+            /* Fast skip for solid-black MCUs (4:3 pillarbox bars = 25% of every frame!) */
+            if (full_h && mx + 16u <= width) {
+                dvr_u32 or_rgb = 0u;
+                for (dvr_u32 dy = 0; dy < 16u; dy++) {
+                    const dvr_u32 *row = argb + (my + dy) * width + mx;
+                    for (dvr_u32 dx = 0; dx < 16u; dx++) or_rgb |= row[dx];
+                    if (or_rgb & 0x00ffffffu) break;
+                }
+                if ((or_rgb & 0x00ffffffu) == 0u) {
+                    for (int b = 0; b < 4; b++)
+                        dvr_encode_dc_only(&w, blk_y_dc, &dc_y, &g_dvr_tbl.dc_y, &g_dvr_tbl.ac_y);
+                    dvr_encode_dc_only(&w, 0, &dc_cb, &g_dvr_tbl.dc_c, &g_dvr_tbl.ac_c);
+                    dvr_encode_dc_only(&w, 0, &dc_cr, &g_dvr_tbl.dc_c, &g_dvr_tbl.ac_c);
+                    continue;
                 }
             }
-            for (int i = 0; i < 64; i++) {
-                cb[i] >>= 2;
-                cr[i] >>= 2;
+            /* 2x2 quad RGB -> YCbCr 4:2:0: 4x fewer chroma multiplies, zero cb/cr clear+shift loops */
+            for (dvr_u32 dy = 0; dy < 16u; dy += 2u) {
+                dvr_u32 py0 = my + dy;
+                dvr_u32 py1 = py0 + 1u;
+                if (py0 >= height) py0 = height - 1u;
+                if (py1 >= height) py1 = height - 1u;
+                const dvr_u32 *r0 = argb + py0 * width;
+                const dvr_u32 *r1 = argb + py1 * width;
+                dvr_u32 by_row = (dy >= 8u) ? 2u : 0u;
+                dvr_u32 sy0 = (dy & 7u) * 8u;
+                dvr_u32 sy1 = sy0 + 8u;
+                dvr_u32 cy_row = (dy >> 1) * 8u;
+                for (dvr_u32 dx = 0; dx < 16u; dx += 2u) {
+                    dvr_u32 px0 = mx + dx;
+                    dvr_u32 px1 = px0 + 1u;
+                    if (px0 >= width) px0 = width - 1u;
+                    if (px1 >= width) px1 = width - 1u;
+                    dvr_u32 p00 = r0[px0], p01 = r0[px1];
+                    dvr_u32 p10 = r1[px0], p11 = r1[px1];
+                    dvr_s32 r00 = (dvr_s32)((p00 >> 16) & 0xffu), g00 = (dvr_s32)((p00 >> 8) & 0xffu), b00 = (dvr_s32)(p00 & 0xffu);
+                    dvr_s32 r01 = (dvr_s32)((p01 >> 16) & 0xffu), g01 = (dvr_s32)((p01 >> 8) & 0xffu), b01 = (dvr_s32)(p01 & 0xffu);
+                    dvr_s32 r10 = (dvr_s32)((p10 >> 16) & 0xffu), g10 = (dvr_s32)((p10 >> 8) & 0xffu), b10 = (dvr_s32)(p10 & 0xffu);
+                    dvr_s32 r11 = (dvr_s32)((p11 >> 16) & 0xffu), g11 = (dvr_s32)((p11 >> 8) & 0xffu), b11 = (dvr_s32)(p11 & 0xffu);
+                    dvr_u32 bi = by_row + ((dx >= 8u) ? 1u : 0u);
+                    dvr_u32 sx = dx & 7u;
+                    yb[bi][sy0 + sx]      = ((77 * r00 + 150 * g00 + 29 * b00 + 128) >> 8) - 128;
+                    yb[bi][sy0 + sx + 1u] = ((77 * r01 + 150 * g01 + 29 * b01 + 128) >> 8) - 128;
+                    yb[bi][sy1 + sx]      = ((77 * r10 + 150 * g10 + 29 * b10 + 128) >> 8) - 128;
+                    yb[bi][sy1 + sx + 1u] = ((77 * r11 + 150 * g11 + 29 * b11 + 128) >> 8) - 128;
+                    dvr_s32 sr = r00 + r01 + r10 + r11;
+                    dvr_s32 sg = g00 + g01 + g10 + g11;
+                    dvr_s32 sb = b00 + b01 + b10 + b11;
+                    dvr_u32 ci = cy_row + (dx >> 1);
+                    cb[ci] = (-43 * sr - 85 * sg + 128 * sb + 512) >> 10;
+                    cr[ci] = (128 * sr - 107 * sg - 21 * sb + 512) >> 10;
+                }
             }
             for (int b = 0; b < 4; b++) {
                 dvr_encode_block(&w, yb[b], &dc_y, g_dvr_tbl.qinv_y, &g_dvr_tbl.dc_y, &g_dvr_tbl.ac_y);

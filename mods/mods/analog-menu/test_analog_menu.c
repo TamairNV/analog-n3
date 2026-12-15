@@ -626,7 +626,7 @@ int main(int argc, char **argv)
     CHECK(rc == AM_RES_NONE && strstr(ui.toast, "ANALOG") != NULL, "DVR requires analog mode");
     s.mode = 1;
     rc = am_input(&ui, &s, &st, 28, 1480, g_theme_count);
-    CHECK(rc == AM_RES_APPLY && !strcmp(ui.action, "record-toggle"), "DVR queues record-toggle");
+    CHECK(rc == AM_RES_APPLY_CLOSE && !strcmp(ui.action, "record-toggle"), "DVR queues record-toggle and closes menu");
     s.mode = 0;
 
     /* ---- v10: RAW CLR migrates to COLOR, saturation persists ---- */

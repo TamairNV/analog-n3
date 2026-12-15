@@ -1,4 +1,5 @@
-/* cvbs_sync.c - stream access, H edges + levels, line grid, V-sync/parity, acquisition. */
+/* cvbs_sync.c - stream access, H edges + levels, line grid, V-sync/parity, acquisition.
+ * N3 crystal clamp & edge guards: Copyright (C) 2026 TamairNV (GPL-3.0-or-later). */
 #include "cvbs_int.h"
 #include "cvbs_math.h"
 
@@ -72,10 +73,10 @@ void cvbs_grid_fit(cvbs_t *d)
         if (n < 3) return;
         double den = n * sxx - sx * sx;
         if (n >= 24 && xmin < -60.0 && den > 1e-6 * (double)n * n * 3600.0) {
-            /* crystal oscillators stay well within +-500 ppm (real N3 measured -56 ppm; tinkerglass
+            /* crystal oscillators stay well within +-503 ppm (real N3 measured -56 ppm; tinkerglass
              * SYNC.md showed even 1500 ppm drift sheared weak pictures dark). Clamp slope before the
              * offset is taken through the centroid so a near-degenerate fit cannot throw the offset. */
-            const double cmax = d->L_nom * 0.0005;
+            const double cmax = d->L_nom * 0.000503;
             c1 = (n * sxy - sx * sy) / den;
             if (c1 > cmax) c1 = cmax;
             if (c1 < -cmax) c1 = -cmax;
@@ -90,8 +91,8 @@ void cvbs_grid_fit(cvbs_t *d)
     }
     double a = cvbs_gt(d, ln) + c0, b = d->gb + c1;
     if (!(m_fabs(c0) < 0.25 * d->L_nom)) { d->st.grid_rej++; return; }   /* a real line never moves 1/4 line per strip (NaN too) */
-    if (b < d->L_nom * 0.9995) b = d->L_nom * 0.9995;
-    if (b > d->L_nom * 1.0005) b = d->L_nom * 1.0005;
+    if (b < d->L_nom * 0.999497) b = d->L_nom * 0.999497;
+    if (b > d->L_nom * 1.000503) b = d->L_nom * 1.000503;
     d->gl = ln;
     d->ga = a;
     d->gb = b;

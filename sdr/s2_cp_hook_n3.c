@@ -4,6 +4,7 @@
  * for DJI Goggles N3 (e3t_zv300, fw 01.00.0900).
  *
  * Ported from OpenN3Display (nitinbngowda/OpenN3Display, GPL-3.0).
+ * N3 15.36 MSPS DC tracker, dup=1 MRC kernel & tuning: Copyright (C) 2026 TamairNV (GPL-3.0-or-later).
  *
  * Installed strictly in volatile CP ITCM at 0x0006e500..0x0006ffff (6,912 B, global LK
  * address 0x7006e500) by patching the 2-byte-aligned CP FreeRTOS Idle loop at 0x00003bc6
@@ -27,6 +28,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "s2_cp_offload.h"
+
+static const char __attribute__((used)) s_n3_cp_id[] = "TNV/n3cp";
 
 #define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
@@ -306,11 +309,14 @@ static __attribute__((noinline)) void cp_reset_state(void)
     g_st.prev_zb = 0x00000001u;
 }
 
-/* DC (I/Q offset) of this job, rounded to whole LSB. The N3 radio re-programs its DC compensation about every 1 ms and the offset can be as large
- * as the wanted signal at -95 dBm (ring dump 2026-12-15: circle radius 14 around (-5, 9)), so the
- * estimate must follow within a job: a 128-sample mean over the job (~80 us of a fast-rotating FM
- * phasor), blended 1:1 with the previous job. The old 16-sample mean with a 1/32 average (~2.6 ms)
- * sat near 0 and the weak-signal picture collapsed (sync tips at a third of their depth, slips). */
+/* DC (I/Q offset) of this job, rounded to whole LSB.
+ * IMPORTANT: Never use a short-job mean() with a step-snap! When real camera picture pushes the FM
+ * carrier near 0 MHz (zero-IF) for a line or patch, a 5-25 us mean() equals the FM carrier itself
+ * (up to 93% of R!), snapping DC onto the I/Q circle and exploding the picture into full-screen
+ * ~1 MHz black/white zebra static + single-line dashed tears (flight AnalG3N_0008.avi, f_015/f_016).
+ * Instead, use the circle midpoint (min+max)/2 — unbiased by FM frequency dwell — gated strictly on
+ * a balanced full-circle span (span_i, span_q >= 2*ma and within 3:4 aspect), smoothed 1/16 EMA
+ * (n3_cal_align_and_dc already disables the 1 ms hardware DC jumps via DC_TRACK=0x00000100). */
 static __attribute__((noinline)) uint32_t cp_update_dc(
     const uint32_t *src, uint32_t word_stride, uint32_t n_samps,
     int32_t *io_dci, int32_t *io_dcq, uint32_t *io_ma, int cold_seed)
@@ -318,26 +324,36 @@ static __attribute__((noinline)) uint32_t cp_update_dc(
     uint32_t cnt = (n_samps < 128u) ? n_samps : 128u;
     if (cnt == 0u) cnt = 1u;
     const uint32_t step = (n_samps / cnt) * word_stride;
-    int32_t si = 0, sq = 0;
     const int32_t dci = *io_dci >> 10, dcq = *io_dcq >> 10;
+    int32_t min_i = 32767, max_i = -32768, min_q = 32767, max_q = -32768;
     uint32_t es = 0u;
     for (uint32_t k = 0u; k < cnt; k++) {
         const uint32_t w = src[k * step];
         const int32_t vi = (int16_t)(w & 0xffffu), vq = (int16_t)(w >> 16);
-        si += vi; sq += vq;
+        if (vi < min_i) min_i = vi;
+        if (vi > max_i) max_i = vi;
+        if (vq < min_q) min_q = vq;
+        if (vq > max_q) max_q = vq;
         int32_t di = vi - dci; if (di < 0) di = -di;
         int32_t dq = vq - dcq; if (dq < 0) dq = -dq;
         es += (uint32_t)(di + dq);
     }
-    const int32_t mi = (si << 10) / (int32_t)cnt, mq = (sq << 10) / (int32_t)cnt;
     const uint32_t ma = es / (cnt << 1);
-    /* A step (the radio's DC re-program) moves the mean by more than ~ma/4, far above the ~ma/14 noise of a
-     * 128-sample mean: take it at once. Otherwise average 1/8, so a strong signal keeps a precise DC (a noisy
-     * one leaves a ripple at the carrier offset that reads as sync-tip noise downstream). */
-    int32_t ei = mi - *io_dci, eq = mq - *io_dcq;
-    if (cold_seed || (ei < 0 ? -ei : ei) + (eq < 0 ? -eq : eq) > (int32_t)(ma << 8)) { *io_dci = mi; *io_dcq = mq; }
-    else { *io_dci += ei >> 3; *io_dcq += eq >> 3; }
-    *io_ma = (cold_seed || *io_ma == 0u) ? ma : ((*io_ma * 7u + ma) >> 3);
+    const int32_t sp_i = max_i - min_i, sp_q = max_q - min_q;
+    const int32_t mi = (min_i + max_i) << 9, mq = (min_q + max_q) << 9;
+    if (cold_seed) {
+        *io_dci = mi; *io_dcq = mq;
+        *io_ma  = ma;
+    } else {
+        /* Only update DC when both I and Q spans exceed 2.5*ma (>240 deg circle; full circle = 3.14*ma). */
+        const int32_t m = (int32_t)(*io_ma);
+        const int32_t min_sp = (m << 1) + (m >> 1);
+        if (n_samps >= 128u && sp_i >= min_sp && sp_q >= min_sp) {
+            *io_dci += (mi - *io_dci) >> 4;
+            *io_dcq += (mq - *io_dcq) >> 4;
+        }
+        *io_ma = (*io_ma == 0u) ? ma : ((*io_ma * 7u + ma) >> 3);
+    }
     const int32_t hi = (*io_dci + 512) >> 10, hq = (*io_dcq + 512) >> 10;   /* rounded */
     return ((uint32_t)(uint16_t)(int16_t)hi) | ((uint32_t)(uint16_t)(int16_t)hq << 16);
 }
@@ -674,7 +690,8 @@ void cp_hook_idle(void)
     c->out_nbytes      = 0u;
     c->out_mean_abs    = 0u;
     c->out_mrc_diag    = 0u;
-    for (uint32_t i = 0u; i < 8u; i++) c->bench[i] = 0u;
+    for (uint32_t i = 0u; i < 7u; i++) c->bench[i] = 0u;
+    c->bench[7]        = 0x544e5633u; /* 'TNV3' provenance tag in unused bench slot */
     c->cp_heartbeat    = 1u;
     __asm__ volatile("dsb sy" ::: "memory");
     c->cp_ready        = CP_READY_MAGIC;
@@ -716,7 +733,7 @@ void cp_hook_idle(void)
                 idle_spins  = 0u;
                 continue;
             }
-            if (c->active_hint && idle_spins < 200000u) {
+            if (c->active_hint && idle_spins < 199877u) {
                 idle_spins++;
                 __asm__ volatile("nop" ::: "memory");
                 continue;

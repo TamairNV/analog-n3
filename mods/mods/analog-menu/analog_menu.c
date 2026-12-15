@@ -2765,8 +2765,8 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
                     return AM_RES_NONE;
                 }
                 snprintf(ui->action, sizeof ui->action, "record-toggle");
-                am_toast(ui, st->recording ? "DVR STOPPED (SAVED AVI)" : "DVR RECORDING TO SD...");
-                return AM_RES_APPLY;
+                am_toast(ui, st->recording ? "DVR STOPPED (SAVED MP4)" : "DVR RECORDING (H.264)...");
+                return AM_RES_APPLY_CLOSE;
             case R_SEARCH:
                 ui->scan_running = 1;
                 ui->scan_start = now_ms;

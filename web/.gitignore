@@ -1,0 +1,5 @@
+node_modules
+dist
+public/payload/*.bin
+public/payload/s2_sdr_daemon
+public/payload/*.so

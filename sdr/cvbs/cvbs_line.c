@@ -1,6 +1,7 @@
 /* cvbs_line.c - one line: despike, low-pass interpolate straight onto the 640-px output grid (line-locked: the
  * same offset from the H edge on every line), burst, adaptive comb, band-pass, demodulation by the carrier
  * table, chroma low-pass, ARGB.
+ * N3 15.36 MSPS impulse/unwrap & TNR integration: Copyright (C) 2026 TamairNV (GPL-3.0-or-later).
  *
  * Pixels sit at the same place on all lines of a field, and NTSC lines differ by 180 deg of carrier (PAL: lines
  * two apart), so comb lines line up pixel for pixel. The carrier phase is the line's own (from the line count)

@@ -257,16 +257,34 @@ void cvbs_blit_640x360(const cvbs_t *d, uint32_t *dst, int aspect_16_9)
 {
     const int h = d->rows, p = d->il_score >= 2 ? d->par : 0;
     const int ow = aspect_16_9 ? W : 480, ox = (W - ow) / 2;
+    /* Precompute 8-bit fixed-point horizontal map once per frame (replaces 230k double ops on RT thread). */
+    uint16_t x0_tab[W];
+    uint8_t  wx_tab[W];
+    if (!aspect_16_9) {
+        const uint32_t step = ((uint32_t)W << 16) / (uint32_t)ow;
+        int32_t fx = (int32_t)(step >> 1) - 32768;
+        for (int x = 0; x < ow; x++, fx += (int32_t)step) {
+            int32_t c = fx;
+            if (c < 0) c = 0;
+            if (c > ((W - 2) << 16) + 65535) c = ((W - 2) << 16) + 65535;
+            x0_tab[x] = (uint16_t)(c >> 16);
+            wx_tab[x] = (uint8_t)((c >> 8) & 255);
+        }
+    }
     for (int y = 0; y < 360; y++) {
         uint32_t *o = dst + y * W;
         double fy = ((y + 0.5) * (2.0 * h) / 360.0 - 0.5 - p) * 0.5;   /* field row at this frame position */
         int y0 = (int)m_floor(fy), w8 = (int)((fy - y0) * 256.0);
         const uint32_t *A = d->fb + clampi(y0, 0, h - 1) * W, *B = d->fb + clampi(y0 + 1, 0, h - 1) * W;
-        for (int x = 0; x < W; x++) {
-            if (x < ox || x >= ox + ow) { o[x] = 0xff000000u; continue; }
-            double fx = (x - ox + 0.5) * (double)W / ow - 0.5;
-            int x0 = clampi((int)fx, 0, W - 2), wx = (int)((fx - x0) * 256.0);
-            o[x] = mix(mix(A[x0], A[x0 + 1], wx), mix(B[x0], B[x0 + 1], wx), w8);
+        if (aspect_16_9) {
+            for (int x = 0; x < W; x++) o[x] = mix(A[x], B[x], w8);
+        } else {
+            for (int x = 0; x < ox; x++) o[x] = 0xff000000u;
+            for (int x = 0; x < ow; x++) {
+                int x0 = x0_tab[x], wx = wx_tab[x];
+                o[ox + x] = mix(mix(A[x0], A[x0 + 1], wx), mix(B[x0], B[x0 + 1], wx), w8);
+            }
+            for (int x = ox + ow; x < W; x++) o[x] = 0xff000000u;
         }
     }
 }

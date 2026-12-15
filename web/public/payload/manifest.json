@@ -1,0 +1,85 @@
+{
+  "version": "9.2.0",
+  "generatedAt": "2026-12-15T23:26:14.158Z",
+  "targetDevice": "e3t_zv300",
+  "targetFirmware": "01.00.0900",
+  "files": [
+    {
+      "name": "s2_ap_hook_cp.bin",
+      "url": "./payload/s2_ap_hook_cp.bin",
+      "remotePath": "/data/local/tmp/odji/s2_ap_hook_cp.bin",
+      "mode": "ram",
+      "targetType": "odji",
+      "permission": 420,
+      "size": 24382,
+      "sha256": "c011d96bd4487f55b5842de085187a3075eac6f3b0137151aba0ad86ca19fc74",
+      "description": "Volatile Sparrow2 AP hook (CP-enabled, 9.3 ms ring)"
+    },
+    {
+      "name": "s2_cp_hook_n3.bin",
+      "url": "./payload/s2_cp_hook_n3.bin",
+      "remotePath": "/data/local/tmp/odji/s2_cp_hook_n3.bin",
+      "mode": "ram",
+      "targetType": "odji",
+      "permission": 420,
+      "size": 6898,
+      "sha256": "e6edf22d7da888bfa83c9a02f7b5486c0c71dfcb90b687b11dd2c0516ab72e4d",
+      "description": "Volatile Sparrow2 CP 624 MHz DSP hook (DUAL 2+3 Fusion)"
+    },
+    {
+      "name": "s2_rf_switch.sh",
+      "url": "./payload/s2_rf_switch.sh",
+      "remotePath": "/data/local/tmp/odji/s2_rf_switch.sh",
+      "mode": "ram",
+      "targetType": "odji",
+      "permission": 493,
+      "size": 33382,
+      "sha256": "6031f504f01ca025086496f1bd96666e65ea2ac1d8a593949e89c7c71cc9d8d5",
+      "description": "Volatile Sparrow2 RF switcher (100% RX-only)"
+    },
+    {
+      "name": "s2_sdr_daemon",
+      "url": "./payload/s2_sdr_daemon",
+      "remotePath": "/data/local/tmp/odji/stage/s2_sdr_daemon",
+      "mode": "ram",
+      "targetType": "vendor-stage",
+      "permission": 493,
+      "size": 431392,
+      "sha256": "bc8fc91020b205606572de018b8f495f1a8f801682f0c66323d057283ba08ea0",
+      "description": "ARM64 SDR, CVBS & Hardware H.264 MP4 DVR daemon (staged for /vendor)"
+    },
+    {
+      "name": "mod_analog_menu.so",
+      "url": "./payload/mod_analog_menu.so",
+      "remotePath": "/data/local/tmp/odji/mods/mod_analog_menu.so",
+      "mode": "ram",
+      "targetType": "vendor-stage",
+      "permission": 420,
+      "size": 124776,
+      "sha256": "ff8caf2a82a94445dceae18b6ca21cd892da78a27750db7e349c2496731f91fd",
+      "description": "In-goggles Cascade UI menu mod (auto-closes on DVR REC for 60 FPS live view)"
+    },
+    {
+      "name": "b.so",
+      "url": "./payload/b.so",
+      "remotePath": "/data/local/tmp/odji/stage/b.so",
+      "mode": "permanent",
+      "targetType": "vendor-stage",
+      "permission": 493,
+      "size": 3600,
+      "sha256": "79823d33b0ec5d7a9b71cd91d4cdb3649e62ec607e73805a02c5019fd329f9a6",
+      "description": "Freestanding boot starter (loads odji_boot.sh once per boot)"
+    },
+    {
+      "name": "odji_boot.sh",
+      "url": "./payload/odji_boot.sh",
+      "remotePath": "/data/local/tmp/odji/stage/odji_boot.sh",
+      "mode": "permanent",
+      "targetType": "vendor-stage",
+      "permission": 493,
+      "size": 3128,
+      "sha256": "944c76054c2a86ea2e84aa735f832a6254a2689b7d1963b2f22aba691a1ba88e",
+      "description": "N3 boot launcher with stock-UI fallback & kill-switch"
+    }
+  ]
+}

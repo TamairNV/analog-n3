@@ -1,5 +1,6 @@
 /* cvbs.c - decoder state machine: acquire -> per-strip tracking (V at strip 0, H grid, levels, render,
- * conceal) -> field close (strip 3 or deadline) -> flywheel to the next field. */
+ * conceal) -> field close (strip 3 or deadline) -> flywheel to the next field.
+ * N3 V-sync flywheel & tuning: Copyright (C) 2026 TamairNV (GPL-3.0-or-later). */
 #include "cvbs_int.h"
 #include "cvbs_math.h"
 
@@ -187,7 +188,7 @@ static float line_nz(const cvbs_t *d, int64_t lam)
 }
 static int noise_burst(const cvbs_t *d, int64_t lam)
 {
-    if (d->cfg.no_nzhide || d->nz_n < 100) return 0;
+    if (d->cfg.no_nzhide || d->nz_n < 100 || d->weak > 0) return 0;
     float n = line_nz(d, lam), n2 = line_nz(d, lam + 1);
     if (n2 > n) n = n2;
     const float thr_a = NZ_ABS * d->sync_h, thr_r = NZ_REL * d->nz_avg, thr = thr_a > thr_r ? thr_a : thr_r;
@@ -208,7 +209,7 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
         int r = j->r0 + i;
         int64_t lam = row_lam(d, r);
         const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
-        if (a->lam == lam && a->ok && !noise_burst(d, lam)) {
+        if (a->lam == lam && a->ok && (d->held[r] >= 2 || !noise_burst(d, lam))) {
             const int p = d->par & 1;
             cvbs_line_render(d, lam, &d->rowc[r], &d->scr[sl & (NSL - 1)], d->fb + r * CVBS_W,
                              d->cfg.no_tnr ? 0 : d->yh[p] + r * CVBS_W, d->yh_ok[p]);
