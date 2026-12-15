@@ -1,12 +1,12 @@
 <div align="center">
 
-# AnalG3N — N3 Port
+# N3 Analog (AnalG3N — N3 Port)
 
-### Analog 5.8 GHz FPV on the DJI Goggles N3, using the goggles' own radio
+### Analog 5.8 GHz FPV + Dual-Antenna Fusion + Hardware H.264 DVR on the DJI Goggles N3
 
 No analog bay. No AV-in dongle. No soldering. No external VRX.
 Your N3 boots 100% stock DJI O4 digital, and an in-goggles menu switches it to live
-5.8 GHz analog video decoded on the goggles' built-in **Sparrow2** radio — then back again.
+60 FPS 5.8 GHz analog video decoded on the goggles' built-in **Sparrow2** radio — then back again.
 
 <p>
   <a href="https://n3analog.tamairnv.co.uk"><img src="https://img.shields.io/badge/Guide%20%26%20Downloads-n3analog.tamairnv.co.uk-0284C7?style=flat-square&labelColor=1B2430" alt="Guide and downloads"></a>
@@ -43,9 +43,8 @@ If you have a **Goggles 3** (not N3), use the upstream project directly: **[code
 
 | | |
 |---|---|
-| **Works** | Live analog picture from the goggles' own radio. Switching analog → DJI digital and back. The on-goggles menu (now drawn **over** the analog video), themes and sounds. Optional start-at-power-on with no PC attached. |
-| **Experimental** | This is a port. It is tested on exactly one N3 on one firmware. Picture quality and antenna combining are not as mature as the G3 build. Expect rough edges. |
-| **Not yet** | DVR recording to the SD card on N3. |
+| **Works** | **60 FPS live analog video** (~6 ms OLED latency) using the goggles' built-in Sparrow2 radio. **Dual-antenna Fusion (`DUAL2+3` MRC)** running on the 624 MHz Sparrow2 CP at 15.36 MSPS. **Hardware silicon H.264 `.mp4` DVR (`640×480 @ 60 FPS`, 8 Mbps)** via `/dev/venc` saved straight to your microSD card (`DCIM/AnalG3N/AnalG3N_XXXX.mp4`) with zero live-view frame drops and auto-closing DVR menu. On-goggles menu composited **over** live video, themes, sounds, instant Analog ↔ Stock DJI O4 Digital switching, and optional boot auto-start. |
+| **Known rough edges** | Occasional tiny horizontal black ticks on some scenes (1 ms RXDFE DC step transient); weak-signal range tuning is still being refined. Experimental CEVA-X PHY DSP offload lives in `sdr/dsp/` (`set-dsp 1`, off by default). |
 | **Only on** | **Goggles N3 (`e3t_zv300`), firmware `01.00.0900` (build `29024`)**. Other firmware is untested, and `01.00.1000`+ closes the root method entirely (see below). |
 
 This port is **not made, supported, or endorsed by DJI**, and it is not official AnalG3N. Use it on goggles you own, at your own risk.
@@ -64,19 +63,52 @@ Analog on the N3 is real, but it is a hack on a locked device. Be honest with yo
 
 ---
 
-## Quick start
+## Quick start & Install Instructions
 
-The short version is below. The **[website guide](https://n3analog.tamairnv.co.uk)** has the full step-by-step with screenshots and the exact commands.
+### Prerequisites
+- **DJI Goggles N3 (`e3t_zv300`) on firmware `01.00.0900`** with root ADB enabled (rooting is covered upstream in [OpenDJI](https://github.com/LAP87/OpenDJI) / [AnalG3N](https://codeberg.org/yi5/AnalG3N)).
+- USB-C cable + a PC with `adb` and Python 3 (or Chromium/Chrome/Edge for the WebUSB flasher in [`web/`](web/)).
+- Optional: **microSD card formatted exFAT** for hardware H.264 `.mp4` DVR recordings.
 
-1. **Have root on your N3** (`01.00.0900`), a PC with `adb` and Python 3, and a USB-C cable. Rooting is covered upstream, not here.
-2. **Back up both `/vendor` partitions** to your PC and check the copies open. This is your way back.
-3. **Download** the N3 package from the [website](https://n3analog.tamairnv.co.uk) and check it against `SHA256SUMS.txt`.
-4. **Copy the files** from `vendor/` into the root of `/vendor` (remount read-write from the `dji_services` context, write, verify md5, remount read-only), and copy `n3/` and `themes/` into `/data/local/tmp/odji/`.
-5. **Start it** by hand once: run `n3/ui_vendor.sh` in the `dji_services` context, then `/vendor/s2_sdr_daemon --daemon`. Check analog works before going further.
-6. **(Optional) start at power-on:** run [`n3boot/patch_gps_hook.py`](n3boot/) on your **own** copy of `gps.default.so`, write the patched file back, and reboot. The goggles then come up stock DJI digital and load the mod ~15 s later, no PC needed. **No DJI file is shipped here** — the tool only edits yours, and refuses anything that isn't the stock `0900` file.
+### Option A — Browser Flasher (`web/`)
+A lightweight WebUSB flasher UI lives in [`web/`](web/) supporting **RAM-only** (volatile, lost on reboot) and **Permanent** (auto-start at boot) installs:
+```bash
+cd web
+npm install
+npm run dev
+```
+Connect your rooted N3 over USB-C, open the local page in Chrome/Edge, and follow the on-screen RAM or Permanent install steps.
 
-**Kill switch:** `adb shell 'touch /data/local/tmp/odji/DISABLED'`
-**Full undo:** write your stock `gps.default.so` back and delete the files you added.
+### Option B — Manual ADB Install
+1. **Back up `/vendor` first** (especially `/vendor/lib64/gps.default.so`) to your PC before making any permanent changes.
+2. **Stage the N3 runtime files** onto the goggles (`/data/local/tmp/odji/`):
+   ```bash
+   adb shell 'mkdir -p /data/local/tmp/odji/mods /data/local/tmp/odji/dvr'
+   adb push s2_ap_hook_cp.bin s2_cp_hook_n3.bin s2_rf_switch.sh /data/local/tmp/odji/
+   adb shell 'chmod 755 /data/local/tmp/odji/s2_rf_switch.sh'
+   ```
+3. **Install `/vendor` binaries** (from the `u:r:dji_services:s0` SELinux context — `adb shell`'s `u:r:su:s0` cannot write `/vendor` directly):
+   - Stage `s2_sdr_daemon` and `mod_analog_menu.so` (plus the rest of `mods/*.so`, `libodji_loader.so`, `die_probe`, `s2_usb3_ctl`) into `/data/local/tmp/odji/`.
+   - Remount `/vendor` read-write inside `dji_services`, copy the flat files into `/vendor/`, verify MD5 checksums, and **always remount `/vendor` read-only (`ro`)** immediately afterwards.
+4. **Start manually (RAM test):**
+   - Launch the UI mods (`ui_vendor.sh` in `dji_services`) and `/vendor/s2_sdr_daemon --daemon`.
+   - Confirm Analog video, Fusion (`DUAL2+3`), and DVR work before enabling boot persistence.
+5. **(Optional) Permanent boot auto-start:**
+   - Run [`n3boot/patch_gps_hook.py`](n3boot/patch_gps_hook.py) on your **own** stock `01.00.0900` copy of `/vendor/lib64/gps.default.so` (14 bytes patched; no DJI files are shipped here).
+   - Install `/vendor/b.so`, `/vendor/odji_boot.sh`, and your patched `/vendor/lib64/gps.default.so` (remount `/vendor` `ro`).
+   - Reboot — the goggles boot 100% stock DJI O4 digital and bring N3 Analog online ~15 seconds later with no PC attached.
+
+### DVR Recording Notes
+- Press **DVR REC** in the in-goggles menu to start/stop recording. The menu **auto-closes immediately** so live view stays locked at **60 FPS** (~6 ms OLED latency).
+- Recordings encode in hardware silicon (`640×480 @ 60 FPS`, 8 Mbps High-profile H.264) and mux cleanly into standard `.mp4` files with per-frame VFR timestamps (`1.00×` real-time playback speed).
+- **Where clips are saved:**
+  - With a microSD card inserted: **`DCIM/AnalG3N/AnalG3N_XXXX.mp4`** on the SD card.
+  - Without a microSD card: internal fallback at `/data/local/tmp/odji/dvr/AnalG3N_XXXX.mp4` (pullable via `adb pull`).
+
+### Kill Switch & Full Undo
+- **Disable without uninstalling (kill switch):** `adb shell 'touch /data/local/tmp/odji/DISABLED'`
+- **Re-enable:** `adb shell 'rm -f /data/local/tmp/odji/DISABLED'`
+- **Full undo:** restore your backed-up stock `/vendor/lib64/gps.default.so` and delete the added files in `/vendor` and `/data/local/tmp/odji/`.
 
 ---
 
@@ -87,9 +119,10 @@ No PC or phone needed once it's installed.
 | Action | Control |
 |---|---|
 | **Open the menu** | **Hold the 5D stick UP** (~1 s) anywhere, or press **OK** while watching analog video |
-| **Start analog** | In the menu → **ANALOG FPV** → set band and channel → **START ANALOG FPV** |
+| **Start analog** | In the menu → **ANALOG FPV** → set band/channel & antenna (**DUAL 2+3 Fusion** recommended) → **START ANALOG FPV** |
+| **Start / Stop DVR** | In the menu → **DVR REC** (auto-closes menu immediately; saves `.mp4` to `DCIM/AnalG3N/` on SD card) |
 | **Back to DJI digital** | **EXIT TO DJI O4**, a short press of **BACK** on the analog picture, or reboot |
-| **Move around** | `UP` / `DOWN` move · `OK` open / toggle · `BACK` go up one level |
+| **Move around** | `UP` / `DOWN` move · `OK` open / toggle · `BACK` go up one level / close menu |
 | **Sliders & channel grid** | `LEFT` / `RIGHT` on buzzer volume and in the channel grid |
 
 The menu now composites **over** live analog video, so the buttons work while you're watching. (A big part of this port was fixing a bug where the menu opened invisibly *behind* the video and the goggles seemed frozen.)
@@ -136,8 +169,8 @@ Full detail and the SELinux map: [`findings/root-and-security/n3-root-and-persis
 <summary><strong>Analog RX on Sparrow2</strong></summary>
 
 - A volatile RF image is staged on the Sparrow2 radio at runtime (`sdr/s2_rf_switch.sh` with the `die_probe` / `s2_usb3_ctl` helpers). **Nothing is flashed to the radio** — a reboot restores stock DJI digital.
-- The daemon (`sdr/s2_sdr_daemon.c`) streams the demodulated baseband over USB and runs the CVBS decoder, tuning the selected 5.8 GHz channel (11 bands / 88 channels). Transmit registers (`TXDFE`) are hard-blocked: **receive only.**
-- N3 uses the AP-core path with `DUAL MRC (ANT2+ANT3)` combining and `AUTO 2CH` diversity (the G3-only CP-offload and 100 Hz OLED options are auto-hidden).
+- The 624 MHz Sparrow2 CP (`sdr/s2_cp_hook_n3.c`) performs 15.36 MSPS coherent 360° dual-antenna MRC (`DUAL 2+3` Fusion) with fast circle-fit DC tracking (`sdr/s2_dcf.h`), while the ARM64 daemon (`sdr/s2_sdr_daemon.c`) decodes NTSC/PAL CVBS at 60 FPS and drives the N3's hardware `/dev/venc` H.264 encoder (`sdr/dvr_mp4.h`) for zero-lag `.mp4` DVR.
+- Transmit registers (`TXDFE`) are hard-blocked: **100% receive-only.**
 
 </details>
 
@@ -154,15 +187,47 @@ Full detail and the SELinux map: [`findings/root-and-security/n3-root-and-persis
 
 ## Build from source
 
-The full corresponding GPL source for the prebuilt N3 package is the `n3-analog-source.tar.gz` download on the [website](https://n3analog.tamairnv.co.uk), and it matches this repository. Build helpers for the N3 pieces are in [`n3boot/build/`](n3boot/build/) (the `/tmp`-path rewrite and the daemon build script); the shared mod loader and decoder build as in the upstream project (Android NDK + `arm-none-eabi` toolchain). The boot starter `b.so` is built `-nostdlib` from [`n3boot/n3_boot.c`](n3boot/).
+Build helpers for the N3 pieces live in [`n3boot/build/`](n3boot/build/) (`patch_tmp_paths.py` rewrites `/tmp/odji-*` paths in-place to `/data/local/tmp/o/*` for Android 9 SELinux compatibility on N3 `01.00.0900`).
 
-Repository layout (shared with upstream):
+### 1. ARM64 SDR & Hardware H.264 DVR Daemon (`s2_sdr_daemon`)
+Requires Android NDK (`aarch64-linux-android28-clang`) and Python 3:
+```bash
+cd sdr
+aarch64-linux-android28-clang -mcpu=cortex-a53 -mno-outline-atomics -O3 \
+  -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static \
+  -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 \
+  -o s2_sdr_daemon s2_sdr_daemon.c cvbs/cvbs.c cvbs/cvbs_sync.c cvbs/cvbs_line.c cvbs/cvbs_field.c
+python3 ../n3boot/build/patch_tmp_paths.py s2_sdr_daemon
+```
+
+### 2. UI Menu Mod (`mod_analog_menu.so`)
+```bash
+cd mods/mods/analog-menu
+aarch64-linux-android28-clang -O2 -Wall -Wextra -fPIC -fvisibility=hidden \
+  -I../.. -shared -o ../../build/mod_analog_menu.so analog_menu.c
+python3 ../../../n3boot/build/patch_tmp_paths.py ../../build/mod_analog_menu.so
+```
+
+### 3. Sparrow2 ARM Hooks (`s2_ap_hook_cp.bin`, `s2_cp_hook_n3.bin`) & Boot Starter (`b.so`)
+- Sparrow2 hooks compile with `arm-none-eabi-gcc` (see `sdr/Makefile`).
+- The freestanding boot starter `b.so` builds `-nostdlib` from [`n3boot/n3_boot.c`](n3boot/n3_boot.c).
+
+### 4. Host Unit Tests
+```bash
+# Menu UI tests
+cd mods/mods/analog-menu && sh test_host.sh
+# CVBS decoder tests
+cd sdr/cvbs && cc -O2 test_cvbs.c cvbs.c cvbs_sync.c cvbs_line.c cvbs_field.c -lm -o test_cvbs && ./test_cvbs
+```
+
+Repository layout:
 
 | Directory | Contents |
 |---|---|
-| [`sdr/`](sdr/) | Sparrow2 hooks, the ARM64 `s2_sdr_daemon`, the CVBS decoder, and the RF-switch script |
-| [`mods/`](mods/) | The `LD_PRELOAD` mod loader and the UI / display / QoL mods |
-| [`n3boot/`](n3boot/) | N3 boot hook: `b.so` starter, `odji_boot.sh`, and the `gps.default.so` patch tool |
+| [`sdr/`](sdr/) | Sparrow2 AP/CP hooks, circle DC tracker (`s2_dcf.h`), ARM64 `s2_sdr_daemon`, CVBS decoder, hardware H.264 MP4 muxer (`dvr_mp4.h`), SIMD MJPEG fallback (`dvr_mjpeg.h`), experimental CEVA-X DSP (`sdr/dsp/`), and RF-switch script |
+| [`mods/`](mods/) | The `LD_PRELOAD` mod loader and the UI / display / QoL mods (`mod_analog_menu.so`, `mod_sdr_view.so`) |
+| [`n3boot/`](n3boot/) | N3 boot hook: `b.so` starter, `odji_boot.sh`, `patch_gps_hook.py`, and N3 path patcher |
+| [`web/`](web/) | WebUSB browser flasher UI (RAM-only & Permanent modes) |
 | [`tools/`](tools/) | DUML / ADB-root tooling, USB mirror, latency test, safe-restore |
 | [`findings/`](findings/) | Verified notes on root, SELinux, the bootchain, the firmware matrix, and the Sparrow2 SDR |
 

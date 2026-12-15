@@ -28,6 +28,9 @@ static inline double prof_now(void) { struct timespec t; clock_gettime(CLOCK_THR
 #define NSL      4                   /* max parallel slices */
 #define SP       64                  /* interpolation phases */
 #define ST       8                   /* interpolation taps */
+#ifndef AA_K
+#define AA_K     7                   /* fs > AA_FS_MIN input low-pass: 2*AA_K+1 taps */
+#endif
 #define XB       64                  /* pixels kept before the active window (the burst runs through the chroma path) */
 #define PXO      (XB + 4)            /* index of pixel 0 in px[] (4 more for the filters) */
 #define PX_N     (PXO + CVBS_W + 8)  /* line on the 640-px grid: px[PXO + x], x = -XB-4 .. 647 */
@@ -39,7 +42,6 @@ typedef struct {
     int64_t lam;                     /* line index, INT64_MIN = empty */
     int     ok;                      /* 0 = in a hole / not available */
     int   nclk, nin;               /* FM clicks removed / input samples (noise telemetry) */
-    int   nflat;                   /* samples in exact-zero runs (demod dead zone) bridged on this line */
 } cvbs_aline_t;
 
 typedef struct {                     /* per-slice line scratch */
@@ -69,6 +71,7 @@ struct cvbs {
     int     locked;                  /* edges agree with the grid */
     int64_t lam0;                    /* line index of field line 0 of the field being built */
     int     par, il_score, vs_prev_ok, vs_prev_par;
+    int     v_period, v_matches, v_miss;             /* V-sync cadence flywheel (locked at v_matches >= 2) */
     int64_t vs_prev_lam0;
     int     step[2];                 /* learned field step after a par 0 / par 1 field */
     int     strip, weak, vs_done, adv_pending;
@@ -94,6 +97,8 @@ struct cvbs {
     int     nz_n;                            /* lines in nz_avg (0 after a reset: no hiding until 128) */
     uint32_t nz_hid;                          /* rows hidden as noise bursts (stats) */
     float   sinc[SP][ST];             /* input -> pixel grid: low-pass interpolator */
+    float   aa[AA_K + 1];             /* fs > AA_FS_MIN: extra input low-pass, centre tap first (symmetric) */
+    int     aa_on;
     uint16_t sinch[SP][ST];           /* the same in IEEE half precision (cfg.fp16 load path) */
     float   bp[3];                    /* chroma band-pass on the pixel grid: centre, +-1, +-2 */
     float   cbp[7];                   /* click filter: chroma band-pass on the input grid (fsc +- 1 MHz, 7 taps) */

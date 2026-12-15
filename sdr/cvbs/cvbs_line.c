@@ -1,6 +1,7 @@
 /* cvbs_line.c - one line: despike, low-pass interpolate straight onto the 640-px output grid (line-locked: the
  * same offset from the H edge on every line), burst, adaptive comb, band-pass, demodulation by the carrier
  * table, chroma low-pass, ARGB.
+ * N3 15.36 MSPS impulse/unwrap & TNR integration: Copyright (C) 2026 TamairNV (GPL-3.0-or-later).
  *
  * Pixels sit at the same place on all lines of a field, and NTSC lines differ by 180 deg of carrier (PAL: lines
  * two apart), so comb lines line up pixel for pixel. The carrier phase is the line's own (from the line count)
@@ -14,6 +15,17 @@
 #endif
 
 #define FC_HZ 5.0e6                  /* input low-pass: video to 4.2 MHz, FM noise (rising with f) above */
+/* Above AA_FS_MIN (the N3 CP's 15.36 MSPS) the 8-tap interpolator's roll-off is fs/4 wide (3.8 MHz): FM noise, which
+ * rises with frequency, leaks in from 5..7.7 MHz. A (2*AA_K+1)-tap Blackman-windowed sinc at AA_HZ runs on the
+ * despiked input first. */
+#ifndef AA_FS_MIN
+#define AA_FS_MIN 1.0e12     /* off: on the goggles it took dec_us from ~8.5 to ~14 ms a field at 15.36 MSPS (budget
+                              * 16.7) for ~5 % in test_cvbs aa and no change in concealment on real CP captures.
+                              * -DAA_FS_MIN=12.0e6 turns it back on. */
+#endif
+#ifndef AA_HZ
+#define AA_HZ 1.2e6          /* cutoff above fsc: NTSC 4.78 MHz; PAL 5.63 (test_cvbs: fsc + 0.8 MHz cut PAL chroma to 0.67) */
+#endif
 
 static double sincd(double x)
 {
@@ -38,6 +50,19 @@ void cvbs_line_init(cvbs_t *d)
 #if defined(__aarch64__)
         for (int j = 0; j < ST; j++) { union { __fp16 h; uint16_t u; } cv; cv.h = (__fp16)d->sinc[p][j]; d->sinch[p][j] = cv.u; }
 #endif
+    }
+    d->aa_on = (double)d->cfg.fs > AA_FS_MIN;
+    if (d->aa_on) {
+        const double c2 = 2.0 * (S->fsc + AA_HZ) / (double)d->cfg.fs;
+        double w[AA_K + 1], sum = 0.0;
+        for (int k = 0; k <= AA_K; k++) {
+            double s1, c1, s2, c2w;
+            m_sincos(CVBS_PI * (double)k / (double)(AA_K + 1), &s1, &c1);
+            m_sincos(2.0 * CVBS_PI * (double)k / (double)(AA_K + 1), &s2, &c2w);
+            w[k] = c2 * sincd(c2 * (double)k) * (0.42 + 0.5 * c1 + 0.08 * c2w);
+            sum += k ? 2.0 * w[k] : w[k];
+        }
+        for (int k = 0; k <= AA_K; k++) d->aa[k] = (float)(w[k] / sum);
     }
     /* chroma band-pass, 5 taps on the pixel grid: 0 at DC, 1 and flat at fsc */
     double wc = CVBS_2PI * S->fsc * S->act_us * 1e-6 / CVBS_W, s1, c1, s2, c2;
@@ -128,38 +153,39 @@ static int click_med_width(const cvbs_t *d)
     } while (0)
 
 #if defined(__aarch64__)
+/* Phase-impulse click repair at fs > 12 MSPS (ported from tinkerglass FM-CLICKS.md):
+ * Near FM threshold, a single corrupted I/Q phase sample creates an opposite-sign doublet (a, b)
+ * in the discriminator output. Single-sample despike breaks one half and leaves a large residual
+ * spike (+21x more snow at 12 dB CNR), whereas moving that phase sample midway between its
+ * neighbours (e_i = 0.5*(b - a) when a*b < 0 and |a|,|b| >= 24; out_i = a + e_i - e_{i-1}) cancels
+ * the pair cleanly before range clipping. Runs AFTER unwrap_in so wrapped highlights stay positive. */
+static int impulses_15m(float *x, int n)
+{
+    float e0 = 0.0f;
+    int nimp = 0;
+    for (int i = 0; i < n; i++) {
+        const float a = x[i], b = (i + 1 < n) ? x[i + 1] : 0.0f;
+        float e = 0.0f;
+        if ((a > 24.0f && b < -24.0f) || (a < -24.0f && b > 24.0f)) {
+            e = 0.5f * (b - a);
+            nimp++;
+        }
+        x[i] = a + e - e0;
+        e0 = e;
+    }
+    return nimp;
+}
+
 /* Input bytes -> sign-corrected levels, wrapped whites restored (see cvbs_unwrap_update): a sample far below the
  * sync tip is read as + 256 only when its run touches bright picture at either end, so a
  * real highlight past +127 is kept white while a noise excursion in a dark or mid area (a deep fade) stays a lone
  * low spike for the click filter. */
-#ifndef FLAT_RUN
-#define FLAT_RUN 6
-#endif
-static int unwrap_in(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b2, int nin, float sg, float *x)
+static void unwrap_in(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b2, int nin, float sg, float *x)
 {
     for (int i = 0; i < n1; i++) x[i] = sg * (float)b1[i];
     for (int i = n1; i < nin; i++) x[i] = sg * (float)b2[i - n1];
-    /* The hook's FM discriminator quantizes I/Q to 6 bits: when the carrier dips ~30 dB (frequency-selective
-     * multipath: at certain video levels, ~700 runs/s even on a strong bench link) both round to 0 and the output
-     * is exactly 0 for 1..50 us: flat mid-grey streaks in the picture (flight DVR). A run of >= FLAT_RUN exact zeros
-     * is an erasure: bridge it linearly from its neighbours (a genuinely flat 0 area bridges to itself). */
-    int nflat = 0;
-    if (d->cfg.no_nzhide == 0) {
-        for (int i = 0; i < nin;) {
-            if (x[i] != 0.0f) { i++; continue; }
-            int e = i;
-            while (e < nin && x[e] == 0.0f) e++;
-            if (e - i >= FLAT_RUN) {
-                const float a = i > 0 ? x[i - 1] : (e < nin ? x[e] : 0.0f), b = e < nin ? x[e] : a;
-                const float st = (b - a) / (float)(e - i + 1);
-                for (int k = i; k < e; k++) x[k] = a + st * (float)(k - i + 1);
-                nflat += e - i;
-            }
-            i = e;
-        }
-    }
     const float ut = d->uw_thr;
-    if (ut < -500.0f) return nflat;
+    if (ut < -500.0f) return;
     const float bt = d->blank + 0.7f * (float)d->std->span_ratio * d->sync_h;
     for (int i = 0; i < nin;) {                     /* runs below ut: unwrap if bright picture touches either end */
         if (x[i] >= ut) { i++; continue; }
@@ -169,7 +195,16 @@ static int unwrap_in(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b2
             for (int k = i; k < e; k++) x[k] += 256.0f;
         i = e;
     }
-    return nflat;
+}
+
+static void aa_fir(const float *h, const float *in, float *out, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (i < AA_K || i >= n - AA_K) { out[i] = in[i]; continue; }
+        float acc = h[0] * in[i];
+        for (int k = 1; k <= AA_K; k++) acc += h[k] * (in[i - k] + in[i + k]);
+        out[i] = acc;
+    }
 }
 
 /* cvbs_line_load's input stage in half precision (cfg.fp16): clamp, FM click removal (or a median of mk samples)
@@ -177,29 +212,35 @@ static int unwrap_in(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b2
  * Returns the click count (always the lone-click test, so the click rate does not depend on the filter). */
 __attribute__((target("fullfp16,neon")))
 static int load_px_f16(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b2, int nin, float lo, float hi, float sg,
-                       float spk, float agree, uint64_t P, uint64_t Q, cvbs_scr_t *sc, float *px, int mk, int *nflat)
+                       float spk, float agree, uint64_t P, uint64_t Q, cvbs_scr_t *sc, float *px, int mk)
 {
     _Float16 *x = (_Float16 *)sc->hraw, *x2 = (_Float16 *)sc->hraw2;
     const _Float16 hlo = (_Float16)lo, hhi = (_Float16)hi, hsg = (_Float16)sg, hspk = (_Float16)spk, hag = (_Float16)agree;
+    const int hi_fs = (d->cfg.fs > 12000000u);
+    int nclk = 0;
     {
         float *f = sc->raw;                                  /* sign + context unwrap in float, then half */
-        *nflat = unwrap_in(d, b1, n1, b2, nin, sg, f);
+        unwrap_in(d, b1, n1, b2, nin, sg, f);
+        if (hi_fs) nclk = impulses_15m(f, nin);
         for (int i = 0; i < nin; i++) { _Float16 t = (_Float16)f[i]; x[i] = t < hlo ? hlo : (t > hhi ? hhi : t); }
     }
     (void)hsg;
-    x2[0] = x[0];
-    x2[nin - 1] = x[nin - 1];
-    int nclk = 0;
-    const _Float16 h05 = (_Float16)0.5f, z = (_Float16)0;
-    for (int i = 1; i < nin - 1; i++) {
-        _Float16 m = h05 * (x[i - 1] + x[i + 1]), e = x[i] - m, g = x[i - 1] - x[i + 1];
-        int click = (int)((e < z ? -e : e) > hspk) & (int)((g < z ? -g : g) < hag);
-        x2[i] = click ? m : x[i];
-        nclk += click;
+    const _Float16 *src = x;
+    if (!hi_fs) {
+        x2[0] = x[0];
+        x2[nin - 1] = x[nin - 1];
+        const _Float16 h05 = (_Float16)0.5f, z = (_Float16)0;
+        for (int i = 1; i < nin - 1; i++) {
+            _Float16 m = h05 * (x[i - 1] + x[i + 1]), e = x[i] - m, g = x[i - 1] - x[i + 1];
+            int click = (int)((e < z ? -e : e) > hspk) & (int)((g < z ? -g : g) < hag);
+            x2[i] = click ? m : x[i];
+            nclk += click;
+        }
+        src = x2;
     }
-    const _Float16 *src = x2;
-    if (mk && nin > 10) {                /* median of x, plus x2's chroma band: luma loses the clicks, colour stays */
+    if (mk && nin > 10) {                /* median of x, plus src's chroma band: luma loses the clicks, colour stays */
         _Float16 *mm = (_Float16 *)sc->hraw3;
+        if (hi_fs) for (int i = 0; i < nin; i++) x2[i] = x[i];
         MEDIAN_LINE(_Float16, x, x2, mm, nin, mk);
         _Float16 cb[7];
         for (int k = 0; k < 7; k++) cb[k] = (_Float16)d->cbp[k];
@@ -210,6 +251,17 @@ static int load_px_f16(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *
             x[i] = acc;
         }
         src = x;
+    }
+    if (d->aa_on) {                      /* fs > AA_FS_MIN: input low-pass into the free buffer */
+        _Float16 *o = src == x ? x2 : x, hh[AA_K + 1];
+        for (int k = 0; k <= AA_K; k++) hh[k] = (_Float16)d->aa[k];
+        for (int i = 0; i < nin; i++) {
+            if (i < AA_K || i >= nin - AA_K) { o[i] = src[i]; continue; }
+            _Float16 acc = hh[0] * src[i];
+            for (int k = 1; k <= AA_K; k++) acc += hh[k] * (src[i - k] + src[i + k]);
+            o[i] = acc;
+        }
+        src = o;
     }
     const float16_t *tab = (const float16_t *)&d->sinch[0][0];
     const float16_t *xs = (const float16_t *)src;
@@ -239,7 +291,6 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
     if (a->lam == lam) return;
     a->lam = lam;
     a->ok = 0;
-    a->nflat = 0;
     const cvbs_std_t *S = d->std;
     const double pp = d->pp;
     const double pos0 = cvbs_gt(d, lam) + S->act_us0 * d->spu + (0.5 - PXO) * pp, pend = pos0 + (PX_N - 1) * pp;
@@ -263,21 +314,27 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
     const int mk = click_med_width(d);
 #if defined(__aarch64__)
     if (d->cfg.fp16)
-        a->nclk = load_px_f16(d, b1, n1, b2, nin, lo, hi, sg, spk, agree, P, Q, sc, px, mk, &a->nflat);
+        a->nclk = load_px_f16(d, b1, n1, b2, nin, lo, hi, sg, spk, agree, P, Q, sc, px, mk);
     else
 #endif
     {
         float *x = sc->raw, *x2 = sc->raw2;
-        a->nflat = unwrap_in(d, b1, n1, b2, nin, sg, x);
-        for (int i = 0; i < nin; i++) x[i] = clampf(x[i], lo, hi);
-        x2[0] = x[0];
-        x2[nin - 1] = x[nin - 1];
+        const int hi_fs = (d->cfg.fs > 12000000u);
         int nclk = 0;
-        for (int i = 1; i < nin - 1; i++) {
-            float m = 0.5f * (x[i - 1] + x[i + 1]);
-            int click = (int)(m_fabsf(x[i] - m) > spk) & (int)(m_fabsf(x[i - 1] - x[i + 1]) < agree);
-            x2[i] = click ? m : x[i];
-            nclk += click;
+        unwrap_in(d, b1, n1, b2, nin, sg, x);
+        if (hi_fs) nclk = impulses_15m(x, nin);
+        for (int i = 0; i < nin; i++) x[i] = clampf(x[i], lo, hi);
+        if (!hi_fs) {
+            x2[0] = x[0];
+            x2[nin - 1] = x[nin - 1];
+            for (int i = 1; i < nin - 1; i++) {
+                float m = 0.5f * (x[i - 1] + x[i + 1]);
+                int click = (int)(m_fabsf(x[i] - m) > spk) & (int)(m_fabsf(x[i - 1] - x[i + 1]) < agree);
+                x2[i] = click ? m : x[i];
+                nclk += click;
+            }
+        } else {
+            for (int i = 0; i < nin; i++) x2[i] = x[i];
         }
         a->nclk = nclk;
         if (mk && nin > 10) {            /* as in load_px_f16: median luma, unfiltered chroma band */
@@ -290,6 +347,11 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
                 x[i] = acc;
             }
             x2 = x;                      /* the interpolation below reads x2 */
+        }
+        if (d->aa_on) {                  /* fs > AA_FS_MIN: input low-pass into the free buffer */
+            float *o = x2 == sc->raw ? sc->raw2 : sc->raw;
+            aa_fir(d->aa, x2, o, nin);
+            x2 = o;
         }
 
         /* low-pass interpolation onto the pixel grid (32.32 fixed-point position) */

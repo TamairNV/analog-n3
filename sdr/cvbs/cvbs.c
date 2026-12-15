@@ -1,5 +1,6 @@
 /* cvbs.c - decoder state machine: acquire -> per-strip tracking (V at strip 0, H grid, levels, render,
- * conceal) -> field close (strip 3 or deadline) -> flywheel to the next field. */
+ * conceal) -> field close (strip 3 or deadline) -> flywheel to the next field.
+ * N3 V-sync flywheel & tuning: Copyright (C) 2026 TamairNV (GPL-3.0-or-later). */
 #include "cvbs_int.h"
 #include "cvbs_math.h"
 
@@ -29,6 +30,7 @@ void cvbs_reset(cvbs_t *d)
     d->have_grid = d->locked = 0;
     d->strip = d->weak = d->vs_done = d->adv_pending = d->pushed = 0;
     d->vs_prev_ok = 0;
+    d->v_period = d->v_matches = d->v_miss = 0;
     d->yh_ok[0] = d->yh_ok[1] = 0;
     d->eh_n = d->eh_w = 0;
     d->need = 0;
@@ -174,13 +176,10 @@ static void meas_slice(int i0, int i1, int sl, void *ctx)
  * next line (this line's end) is far above the link's typical noise and absolutely large. A uniformly weak link
  * raises the typical level, so it keeps its (noisy) picture instead of freezing. */
 #ifndef NZ_ABS
-#define NZ_ABS 0.10f     /* x sync height */
+#define NZ_ABS 0.30f     /* x sync height (lower-quartile scale; 0.2 hid 2.8 % of clean 15.36 CP rows) */
 #endif
 #ifndef NZ_REL
-#define NZ_REL 3.0f      /* x typical */
-#endif
-#ifndef FLAT_HIDE
-#define FLAT_HIDE 320    /* bridged dead-zone samples (~31 us, half a line) above which the line is hidden instead (64: 4-5 % rows held) */
+#define NZ_REL 4.0f      /* x typical */
 #endif
 static float line_nz(const cvbs_t *d, int64_t lam)
 {
@@ -189,7 +188,7 @@ static float line_nz(const cvbs_t *d, int64_t lam)
 }
 static int noise_burst(const cvbs_t *d, int64_t lam)
 {
-    if (d->cfg.no_nzhide || d->nz_n < 100) return 0;
+    if (d->cfg.no_nzhide || d->nz_n < 100 || d->weak > 0) return 0;
     float n = line_nz(d, lam), n2 = line_nz(d, lam + 1);
     if (n2 > n) n = n2;
     const float thr_a = NZ_ABS * d->sync_h, thr_r = NZ_REL * d->nz_avg, thr = thr_a > thr_r ? thr_a : thr_r;
@@ -210,7 +209,7 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
         int r = j->r0 + i;
         int64_t lam = row_lam(d, r);
         const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
-        if (a->lam == lam && a->ok && !noise_burst(d, lam) && (d->cfg.no_nzhide || a->nflat < FLAT_HIDE)) {
+        if (a->lam == lam && a->ok && (d->held[r] >= 2 || !noise_burst(d, lam))) {
             const int p = d->par & 1;
             cvbs_line_render(d, lam, &d->rowc[r], &d->scr[sl & (NSL - 1)], d->fb + r * CVBS_W,
                              d->cfg.no_tnr ? 0 : d->yh[p] + r * CVBS_W, d->yh_ok[p]);
@@ -256,22 +255,54 @@ static int acquire(cvbs_t *d, const cvbs_view_t *v)
     drop_lines(d);
     for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = 0;
     d->vs_done = 1;                  /* acquisition just measured this field's V-sync */
+    d->v_period = d->v_matches = d->v_miss = 0;
     d->adv_pending = d->pushed = 0;
     d->st.reacq++;
     cvbs_unwrap_update(d, 1);
     return 1;
 }
 
-/* V-sync of the field being built (its VBI precedes strip 0); corrects origin / parity, learns field steps */
+/* V-sync of the field being built (its VBI precedes strip 0); corrects origin / parity, learns field steps.
+ * Once two consecutive field intervals agree (v_matches >= 2), narrow the gate to +-1.5 lines (radius 3 half-lines)
+ * and ignore half-line parity glitches so VBI noise bursts cannot roll the picture (OpenN3Display flywheel).
+ * If V-sync is missed 12 fields in a row (camera reset / source swap), drop cadence lock to re-acquire cleanly. */
 static void vsync_check(cvbs_t *d, const cvbs_view_t *v)
 {
     const int jexp = 2 * d->std->vs_line - d->par, bn = d->std->broad_n;
     int64_t nl;
     int np;
-    if (!cvbs_vsync(d, v, d->lam0, jexp - 8, jexp + bn + 8, jexp, &nl, &np)) { d->vs_prev_ok = 0; return; }
+    const int locked = d->v_matches >= 2;
+    const int radius = locked ? 3 : 8;
+    if (!cvbs_vsync(d, v, d->lam0, jexp - radius - 1, jexp + bn + radius, jexp, &nl, &np)) {
+        d->vs_prev_ok = 0;
+        if (locked) {
+            if (++d->v_miss >= 12) { d->v_matches = 0; d->v_miss = 0; }
+        } else {
+            d->v_matches = 0;
+        }
+        return;
+    }
+    d->v_miss = 0;
+    if (locked) {
+        if (np != d->par) return;    /* reject half-line parity flips when cadence is locked */
+        if (nl != d->lam0) d->st.vsync_fix++;
+        d->lam0 = nl;
+        return;
+    }
+    if (d->vs_prev_ok && (nl - d->lam0 > 2 || d->lam0 - nl > 2)) {
+        d->vs_prev_ok = d->v_matches = 0;
+        return;
+    }
     if (nl != d->lam0 || np != d->par) d->st.vsync_fix++;
     if (d->vs_prev_ok) {
         int stp = (int)(nl - d->vs_prev_lam0), fl = d->std->field_lines;
+        int half = 2 * stp + d->vs_prev_par - np;
+        if (half >= 2 * fl - 2 && half <= 2 * fl + 4) {
+            d->v_matches = (half == d->v_period) ? (d->v_matches < 2 ? d->v_matches + 1 : 2) : 1;
+            d->v_period = half;
+        } else {
+            d->v_matches = 0;
+        }
         if (stp >= fl - 1 && stp <= fl + 2) {
             d->step[d->vs_prev_par] = stp;
             d->il_score = np != d->vs_prev_par ? (d->il_score + 2 > 8 ? 8 : d->il_score + 2)
@@ -294,7 +325,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         if (v->wr < d->need) return;
         if (!acquire(d, v)) {
             o->err = d->st.std ? CVBS_E_NOVSYNC : CVBS_E_NOSIG;
-            d->need = v->wr + (uint64_t)(0.016 * d->cfg.fs);   /* no signal: a try costs ~4 ms on the A55 */
+            d->need = v->wr + (uint64_t)(0.016 * d->cfg.fs);   /* no signal: a try costs ~4-7 ms on the A55 */
             return;
         }
     }
@@ -309,6 +340,8 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
             field_advance(d);
             d->st.late++;
         }
+        /* Do not mark a VBI missing while strip 0 samples are still in flight. */
+        if (v->wr < strip_need(d, 0)) return;
         if (!d->vs_done) {
             PROF_T(tv);
             vsync_check(d, v);
@@ -393,7 +426,15 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     }
     o->err = CVBS_OK;
     if (tried >= 8) {
-        if (found * 10 < tried * 4) { d->weak++; o->err = CVBS_E_WEAK; d->st.weak++; }
+        if (found * 10 < tried * 4) {
+            d->weak++; o->err = CVBS_E_WEAK; d->st.weak++;
+#ifdef SLIP_DEBUG
+            {   int nh = 0; for (int64_t lam = lo; lam <= hi; lam++) nh += mj.st[lam - lo] < 0;
+                float nzm = 0; int nzc = 0; for (int64_t lam = lo; lam <= hi; lam++) if (mj.nz[lam - lo] >= 0) { nzm += mj.nz[lam - lo]; nzc++; }
+                printf("WEAK strip %d lam %lld..%lld pos %.0f tried %d found %d holes %d weak %d nz %.1f (avg %.1f) tip %.1f blank %.1f gb %.3f\n",
+                        k, (long long)lo, (long long)hi, cvbs_gt(d, lo), tried, found, nh, d->weak, nzc ? nzm / nzc : -1, d->nz_avg, d->tip, d->blank, d->gb); }
+#endif
+        }
         else d->weak = 0;
         d->locked = d->weak == 0;
     } else if (tried < (r1 - r0) / 3) {

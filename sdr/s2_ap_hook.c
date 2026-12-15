@@ -1,5 +1,6 @@
 /*
  * s2_ap_hook.c — Volatile Sparrow2 AP Cortex-M7 SDR hook for DJI Goggles N3 (fw 01.00.0900).
+ * N3 CP ring/timing & 01.00.0900 port: Copyright (C) 2026 TamairNV (GPL-3.0-or-later).
  *
  * Installed strictly in volatile AP ITCM at 0x00051000 (MPU R0 RX) by patching 1 word
  * in AP's do_system_init table (0x00000890: omc_init 0x00028781 -> 0x00051001).
@@ -19,8 +20,12 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "s2_dsp_offload.h"
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
 #include "s2_cp_offload.h"
+#endif
+#ifndef TARGET_G3_1400
+static const char __attribute__((used)) s_n3_ap_id[] = "@(#)TamairNV/analog-n3/ap-n3";
 #endif
 
 typedef int      (*omc_init_fn)(void);
@@ -192,6 +197,7 @@ static uint32_t g_warm_ctl;
 static uint32_t g_warm_rd_off;
 static uint32_t g_warm_wr;          /* DMA offset at the last poll of the last warm epoch */
 static uint32_t g_warm_tk;          /* tick when that epoch's warm state was saved */
+static uint32_t g_warm_cyc;         /* DWT->CYCCNT when g_warm_wr was sampled */
 static uint32_t g_warm_fm_state[5]; /* 1-ant: [0]=ps,[1]=praw,[2]=pb; 2-ant: [0]=pA,[1]=pB,[2]=prawA,[3]=prawB,[4]=pb */
 static int32_t  g_warm_dc_q10[4];   /* [0]=dcAi,[1]=dcAq,[2]=dcBi,[3]=dcBq */
 static uint32_t g_warm_ma_ab[2];    /* [0]=maA,[1]=maB */
@@ -250,6 +256,156 @@ static inline void cp_idle_hint(void)
 {
     cp_ctrl_t *cp = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
     if (cp->cp_ready == CP_READY_MAGIC) cp->active_hint = 0u;
+}
+#endif
+
+#if !defined(TARGET_G3_1400) && defined(ENABLE_CP_OFFLOAD)
+/* CEVA-X PHY DSP offload helpers (PTCM 0x29100, DTCM ctrl @ 0x7207F000, MPU R7 NC) */
+static __attribute__((noinline)) int dsp_wait_seq(uint32_t seq)
+{
+    dsp_ctrl_t *d = (dsp_ctrl_t *)(uintptr_t)DSP_CTRL_ADDR;
+    uint32_t t0 = XTASK_GET_TICK();
+    while (d->done_seq != seq) {
+        uint32_t dt = XTASK_GET_TICK() - t0;
+        if (dt > 40u) return 0;
+        if (dt >= 2u) VTASK_DELAY(1);
+    }
+    __asm__ volatile("dmb sy\n\t" ::: "memory");
+    return 1;
+}
+
+static __attribute__((noinline)) int dsp_reset_state(void)
+{
+    dsp_ctrl_t *d = (dsp_ctrl_t *)(uintptr_t)DSP_CTRL_ADDR;
+    if (d->magic != DSP_READY_MAGIC) return 0;
+    uint32_t seq = d->req_seq + 1u;
+    if (seq == 0u) seq = 1u;
+    d->op = DSP_OP_RESET_STATE;
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+    d->req_seq = seq;
+    return dsp_wait_seq(seq);
+}
+
+/* Subsample 32 I/Q pairs, update full-circle-gated midpoint DC + peak, select pre_sh & vps0_idx,
+ * and run CEVA-X Vector FM + Coherent MRC + 7-iter CORDIC -> direct Data DMA OUT into dst. */
+static __attribute__((noinline)) int dsp_demod_chunk(
+    const uint32_t *src, uint32_t *dst, uint32_t n_samps, int dual_mrc, int ant_b_only,
+    int32_t dc_q10[4], uint32_t ma_ab[2], int cold_seed,
+    int ext_dc, uint32_t ext_dc_a, uint32_t ext_dc_b, uint32_t *out_ma)
+{
+    dsp_ctrl_t *d = (dsp_ctrl_t *)(uintptr_t)DSP_CTRL_ADDR;
+    if (d->magic != DSP_READY_MAGIC) return 0;
+
+    /* Exact shifts 16 - VALID_VPS0[i] matching build_dsp.py VALID_VPS0 = [0,1,3,4,5,8,9,10,11,12,13,14,15] */
+    static const uint8_t vps_sh[13] = { 16u,15u,13u,12u,11u,8u,7u,6u,5u,4u,3u,2u,1u };
+    uint32_t pk = 1u;
+    uint32_t dc_a_w, dc_b_w;
+
+    if (ext_dc) {
+        uint32_t ma_m = (dual_mrc && ma_ab[1] > ma_ab[0]) ? ma_ab[1] : (ant_b_only ? ma_ab[1] : ma_ab[0]);
+        /* Circle radius R ~ 1.57 * ma; use 2.25*ma + 16 so VA.vmpyxp never wraps s16 */
+        pk = (ma_m << 1) + (ma_m >> 2) + 16u;
+        dc_a_w = ext_dc_a;
+        dc_b_w = dual_mrc ? ext_dc_b : 0u;
+    } else {
+        uint32_t cnt = (n_samps < 32u) ? n_samps : 32u;
+        uint32_t step = (n_samps / cnt) << 1; /* 2 words per dual-ant pair */
+        if (step == 0u) step = 2u;
+
+        int32_t mni_a = 32767, mxi_a = -32768, mnq_a = 32767, mxq_a = -32768;
+        int32_t mni_b = 32767, mxi_b = -32768, mnq_b = 32767, mxq_b = -32768;
+        uint32_t ea = 0u, eb = 0u;
+        int32_t dci_a = dc_q10[0] >> 10, dcq_a = dc_q10[1] >> 10;
+        int32_t dci_b = dc_q10[2] >> 10, dcq_b = dc_q10[3] >> 10;
+
+        for (uint32_t k = 0u; k < cnt; k++) {
+            uint32_t wa = src[k * step];
+            int32_t ai = (int16_t)(wa & 0xffffu), aq = (int16_t)(wa >> 16);
+            if (ai < mni_a) mni_a = ai;
+            if (ai > mxi_a) mxi_a = ai;
+            if (aq < mnq_a) mnq_a = aq;
+            if (aq > mxq_a) mxq_a = aq;
+            int32_t dai = ai - dci_a; if (dai < 0) dai = -dai;
+            int32_t daq = aq - dcq_a; if (daq < 0) daq = -daq;
+            ea += (uint32_t)(dai + daq);
+            if ((uint32_t)dai > pk) pk = (uint32_t)dai;
+            if ((uint32_t)daq > pk) pk = (uint32_t)daq;
+
+            if (dual_mrc || ant_b_only) {
+                uint32_t wb = src[k * step + 1u];
+                int32_t bi = (int16_t)(wb & 0xffffu), bq = (int16_t)(wb >> 16);
+                if (bi < mni_b) mni_b = bi;
+                if (bi > mxi_b) mxi_b = bi;
+                if (bq < mnq_b) mnq_b = bq;
+                if (bq > mxq_b) mxq_b = bq;
+                int32_t dbi = bi - dci_b; if (dbi < 0) dbi = -dbi;
+                int32_t dbq = bq - dcq_b; if (dbq < 0) dbq = -dbq;
+                eb += (uint32_t)(dbi + dbq);
+                if ((uint32_t)dbi > pk) pk = (uint32_t)dbi;
+                if ((uint32_t)dbq > pk) pk = (uint32_t)dbq;
+            }
+        }
+
+        uint32_t ma = ea / (cnt << 1);
+        uint32_t mb = eb / (cnt << 1);
+        if (cold_seed || ma_ab[0] == 0u) {
+            dc_q10[0] = ((mni_a + mxi_a) >> 1) << 10;
+            dc_q10[1] = ((mnq_a + mxq_a) >> 1) << 10;
+            ma_ab[0]  = ma;
+        } else {
+            ma_ab[0] = (ma_ab[0] * 7u + ma) >> 3;
+            uint32_t spi = (uint32_t)(mxi_a - mni_a), spq = (uint32_t)(mxq_a - mnq_a);
+            if (n_samps >= 64u && spi >= 16u && spq >= 16u && (spi << 2) >= spq * 3u && (spq << 2) >= spi * 3u) {
+                dc_q10[0] = ((mni_a + mxi_a) << 9);
+                dc_q10[1] = ((mnq_a + mxq_a) << 9);
+            }
+        }
+        if (dual_mrc || ant_b_only) {
+            if (cold_seed || ma_ab[1] == 0u) {
+                dc_q10[2] = ((mni_b + mxi_b) >> 1) << 10;
+                dc_q10[3] = ((mnq_b + mxq_b) >> 1) << 10;
+                ma_ab[1]  = mb;
+            } else {
+                ma_ab[1] = (ma_ab[1] * 7u + mb) >> 3;
+                uint32_t spi = (uint32_t)(mxi_b - mni_b), spq = (uint32_t)(mxq_b - mnq_b);
+                if (n_samps >= 64u && spi >= 16u && spq >= 16u && (spi << 2) >= spq * 3u && (spq << 2) >= spi * 3u) {
+                    dc_q10[2] = ((mni_b + mxi_b) << 9);
+                    dc_q10[3] = ((mnq_b + mxq_b) << 9);
+                }
+            }
+        }
+        dc_a_w = ((uint32_t)(uint16_t)(int16_t)((dc_q10[0] + 512) >> 10)) |
+                 ((uint32_t)(uint16_t)(int16_t)((dc_q10[1] + 512) >> 10) << 16);
+        dc_b_w = ((uint32_t)(uint16_t)(int16_t)((dc_q10[2] + 512) >> 10)) |
+                 ((uint32_t)(uint16_t)(int16_t)((dc_q10[3] + 512) >> 10) << 16);
+    }
+
+    uint32_t pk_m = pk + (pk >> 1) + 4u; /* 1.5x peak margin so VA.vmpyxp never wraps s16 */
+    uint32_t pre_sh = 0u;
+    while ((pk_m << pre_sh) < 1024u && pre_sh < 5u) pre_sh++;
+    uint32_t ps = pk_m << pre_sh;
+    uint32_t worst = (dual_mrc ? 4u : 2u) * ps * ps;
+    uint32_t vps_idx = 0u;
+    for (int32_t i = 12; i >= 0; i--) {
+        if ((worst >> vps_sh[i]) <= 16384u) { vps_idx = (uint32_t)i; break; }
+    }
+
+    uint32_t seq = d->req_seq + 1u;
+    if (seq == 0u) seq = 1u;
+    d->op       = DSP_OP_DEMOD;
+    d->flags    = (dual_mrc ? DSP_FLG_DUAL_MRC : 0u) | (ant_b_only ? DSP_FLG_ANT_B_ONLY : 0u);
+    d->src_ext  = (uint32_t)(uintptr_t)src;
+    d->dst_ext  = (uint32_t)(uintptr_t)dst;
+    d->n_samps  = n_samps;
+    d->dc_a     = dc_a_w;
+    d->dc_b     = dc_b_w;
+    d->pre_sh   = pre_sh;
+    d->vps0_idx = vps_idx;
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+    d->req_seq  = seq;
+    if (!dsp_wait_seq(seq)) return 0;
+    if (out_ma) *out_ma = (dual_mrc && ma_ab[1] > ma_ab[0]) ? ma_ab[1] : (ant_b_only ? ma_ab[1] : ma_ab[0]);
+    return 1;
 }
 #endif
 
@@ -700,6 +856,56 @@ static void g3_set_rx_gain_restore(void)
 static void __attribute__((unused)) g3_set_rx_gain_restore(void) {}
 #endif
 
+#ifndef TARGET_G3_1400
+/* N3 (01.00.0900) L1C calibration & RXDFE DC-control tables in SHARERAM (verified from l1c_itcm 0x3537e / 0x355f4
+ * and l1c2 0x73019a06 / 0x73036642; live-verified on e3t_zv300):
+ *  - L1C_CAL_MODE(g,a)   : 0x731d1b24 + g*0x70 + a*0x1c (g=2 is 5.8 GHz nf>=0x888; +0x02=mode, +0x04..+0x0a=taps,
+ *                          +0x14=DC control: 0x01000100 stock quick+slow -> 0x00000100 slow-track only)
+ *  - L1C_CAL_RESULT(g,a) : 0x73195a90 + g*0x120 + a*0x24 (+0x90=mode, +0x94..+0xa0=taps, +0xb0=valid) */
+#define N3_L1C_CAL_BASE      0x731d1b24u
+#define N3_L1C_CAL_MODE(g,a) (N3_L1C_CAL_BASE + (g) * 0x70u + (a) * 0x1cu)
+#define N3_L1C_CAL_RES(g,a)  (0x73195a90u + (g) * 0x120u + (a) * 0x24u)
+
+static void n3_cal_align_and_dc(int enable)
+{
+    if (enable) {
+        /* Align all 4 Group-2 (5.8 GHz) antennas to path mode 2 so DUAL 2+3 always runs clean 8 B/sample (dup=0). */
+        for (uint32_t i = 0u; i < 4u; i++) {
+            const uint32_t m = N3_L1C_CAL_MODE(2u, i);
+            const uint32_t e = REG32(m);
+            if ((e & 0xffffu) != 0u || ((e >> 16) & 0xffu) != 3u) continue;
+            const uint32_t w1 = REG32(m + 4u), w2 = REG32(m + 8u);
+            const int32_t c0 = (int16_t)(w1 & 0xffffu), c1 = (int16_t)(w1 >> 16);
+            const int32_t c2 = (int16_t)(w2 & 0xffffu), c3 = (int16_t)(w2 >> 16);
+            const int32_t t3 = c2 + c3;
+            if (t3 > 511 || t3 < -512) continue;
+            const uint32_t r = N3_L1C_CAL_RES(2u, i);
+            if ((REG32(r + 0x90u) & 0xffu) == 3u && REG32(r + 0xb0u) != 0u) {
+                REG32(r + 0x90u) = (REG32(r + 0x90u) & ~0xffu) | 2u;
+                REG32(r + 0x94u) = 0u;
+                REG32(r + 0x98u) = (uint32_t)c0;
+                REG32(r + 0x9cu) = (uint32_t)c1;
+                REG32(r + 0xa0u) = (uint32_t)t3;
+            }
+            REG32(m + 4u) = ((uint32_t)c0 & 0xffffu) << 16;
+            REG32(m + 8u) = ((uint32_t)c1 & 0xffffu) | (((uint32_t)t3 & 0xffffu) << 16);
+            REG32(m)      = (e & ~0x00ff0000u) | (2u << 16);
+        }
+    }
+    /* Switch RXDFE DC correction in Groups 1..3: clear byte 3 (1 ms quick DC jump), keep byte 1 (slow track,
+     * 3.4x lower radius noise: rad_std 7.8 vs 26.8 with 0x00000000 on ring dump 2026-12-15). */
+    for (uint32_t g = 1u; g <= 3u; g++) {
+        for (uint32_t i = 0u; i < 4u; i++) {
+            const uint32_t dc = N3_L1C_CAL_MODE(g, i) + 0x14u;
+            const uint32_t v  = REG32(dc);
+            if ((v & ~0x01000101u) != 0u) continue; /* sanity check: must look like stock DC word */
+            REG32(dc) = enable ? ((v & ~0x01000000u) | 0x00000100u) : (v | 0x01000100u);
+        }
+    }
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+}
+#endif
+
 static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms);
 
 /* G3 (01.00.1400) L1C2 continuous-RX SHARERAM patch (0x73018000, MPU R12 RW).
@@ -809,6 +1015,7 @@ static void restore_digital_stock(void)
     REG32(G3_SCAN_SLOT0_B)  = 0x00040a00u;
     REG32(G3_SCAN_SLOT1_B)  = 0x00050856u;
 #else
+    n3_cal_align_and_dc(0);   /* restore stock RXDFE DC words before handing back to DJI O4 */
     g3_set_rx_gain_restore(); /* N3 port: restore DJI's gain LUT before handing back to digital */
     set_bw_code(5u);
     REG32(L1C_SCAN_SLOT0) = 0x0a000200u;
@@ -841,6 +1048,7 @@ static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
     REG32(G3_SCAN_SLOT0_B) = bw0 | nf;
     REG32(G3_SCAN_SLOT1_B) = bw1 | nf;
 #else
+    n3_cal_align_and_dc(1);   /* align 5.8 GHz path modes -> dup=0 and disable 1 ms quick DC jumps */
     uint32_t w0 = (REG32(L1C_SCAN_SLOT0) & 0x0000ffffu) | (nf << 16);
     uint32_t w1 = (REG32(L1C_SCAN_SLOT1) & 0xffff0000u) | nf;
     REG32(L1C_SCAN_SLOT0) = w0;
@@ -2165,8 +2373,14 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const int wait_win      = (flags & 1u) ? 1 : 0;
     const int decim2_bw     = (flags & 2u) ? 1 : 0;
     const int keep_dma_warm = (flags & 8u) ? 1 : 0;
+#if !defined(TARGET_G3_1400) && defined(ENABLE_CP_OFFLOAD)
+    const int use_dsp       = (!decim2_bw && (flags & 262144u) &&
+                               ((dsp_ctrl_t *)(uintptr_t)DSP_CTRL_ADDR)->magic == DSP_READY_MAGIC) ? 1 : 0;
+#else
+    const int use_dsp       = 0;
+#endif
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
-    const int use_cp        = ((flags & 64u) && ((cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR)->cp_ready == CP_READY_MAGIC) ? 1 : 0;
+    const int use_cp        = (use_dsp || ((flags & 64u) && ((cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR)->cp_ready == CP_READY_MAGIC)) ? 1 : 0;
 #else
     const int use_cp        = 0;
 #endif
@@ -2247,16 +2461,17 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
      * (ends 0x733b7000 < 0x733c0000). 0x117000 = 1,142,784 B (9.3 ms), a multiple of 96 and 256 B, and
      * larger than the 6 ms snap + 32768-sample lap margin. */
     /* CP offload (ENABLE_CP_OFFLOAD, OpenN3Display GPL-3.0): CP reads SHARERAM via MPU R10
-     * (0x73200000..0x733bffff). 0x7330d000+ collides after ~3-4 s; with the zero-seize stub
-     * (0x73052e1c == 0xf0154620) redirecting stock RXDFE pointers to 0x73200000, 0x73240000..0x7330bfff
-     * (0x000cc000 B = 6.80 ms) is proven clean. Without the stub, stock RXDFE reaches 0x7329dfff, so
-     * stay in 0x732a0000..0x7330bfff (0x0006c000 B = 3.60 ms, exact multiple of 32/64/96/128/192/256/4096 B,
-     * 4 KiB guard below 0x7330d000). */
+     * (0x73200000..0x733bffff). With our N3 seize fix (L1C2 search-hold + DSP decode suppress),
+     * the full 0x732a0000..0x733b6fff ring (0x00117000 B = 9.30 ms) is proven clean on CP
+     * (uniform noise across all 16 ring slices, 0 holes / 0 slips over 2+ min DUAL2+3) and
+     * avoids the ~0.7 holes/s mid-epoch snaps caused by the old 3.60 ms (0x0006c000) ring. */
 #ifdef ENABLE_CP_OFFLOAD
-    const int n3_zs_stub     = (use_cp && REG32(0x73052e1cu) == 0xf0154620u) ? 1 : 0;
-    const uint32_t ring_base = use_cp ? (n3_zs_stub ? 0x73240000u : 0x732a0000u)
+    /* The 9.30 ms ring is proven only with the seize fix live (daemon flag 131072): without it the stock
+     * RXDFE reaches 0x7330d000+ within 3-4 s, so the CP keeps the old 3.60 ms ring below that. */
+    const int      cp_small_ring = (use_cp && !(flags & 131072u)) ? 1 : 0;
+    const uint32_t ring_base = use_cp ? 0x732a0000u
                                       : (ring_lk ? LK_SRAM_RING_BASE : 0x732a0000u);
-    const uint32_t ring_len  = use_cp ? (n3_zs_stub ? 0x000cc000u : 0x0006c000u)
+    const uint32_t ring_len  = use_cp ? (cp_small_ring ? 0x0006c000u : 0x00117000u)
                                       : (ring_lk ? LK_SRAM_RING_LEN : 0x00117000u);
 #else
     const uint32_t ring_base = ring_lk ? LK_SRAM_RING_BASE : 0x732a0000u;
@@ -2269,7 +2484,12 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const uint32_t expected_ctl   = 1u | (1u << 8) | (ant_mask << 16);
     const uint32_t warm_key       = expected_ctl | ((uint32_t)decim2_bw << 31) |
                                     ((uint32_t)decim32_clr << 30) | ((uint32_t)use_cp << 29) |
-                                    ((uint32_t)wide_lag2 << 28) | ((uint32_t)ring_lk << 27);
+                                    ((uint32_t)wide_lag2 << 28) | ((uint32_t)ring_lk << 27)
+#ifdef ENABLE_CP_OFFLOAD
+                                    | ((uint32_t)cp_small_ring << 26)   /* a ring change must start cold */
+                                    | ((uint32_t)use_dsp << 25)
+#endif
+                                    ;
 
     uint32_t rd_off      = 0u;
     uint32_t prev_wr     = 0u;
@@ -2302,25 +2522,28 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     if (keep_dma_warm && g_warm_ctl == warm_key &&
         REG32(L1C_RXDFE_DUMP_CTL + 0x00u) == expected_ctl) {
         uint32_t wr = REG32(base + 0x5cu);
+        uint32_t wr_cyc = DWT_CYCCNT_REG;
         if (wr >= ring_base && wr < ring_base + ring_len) {
             uint32_t wr_off = (wr - ring_base) & ~31u;
             uint32_t lag = (wr_off >= g_warm_rd_off) ? (wr_off - g_warm_rd_off)
                                                      : (ring_len - g_warm_rd_off + wr_off);
-            /* lag is modulo ring_len, so a gap of more than one ring (10.6 ms) since the last
-             * epoch shows up as a small lag. Bound it by the clock: backlog at the end of the
-             * last epoch + DMA since then (+2 ticks covers tick granularity and the last chunk).
-             * If that could reach a full ring, resume at live and count an overrun. A large but
-             * unlapped lag resumes and the loop's own (counted) snap handles it; this replaces
-             * the uncounted 6 ms snap and a third branch that was dead (lag < ring_len). */
+            /* lag is modulo ring_len, so a gap of more than one ring since the last epoch shows
+             * up as a small lag. Bound it with DWT->CYCCNT (624 MHz, wraps at 6.88 s) captured
+             * right when g_warm_wr was read, plus 16 KiB (~0.13 ms) margin for DMA burst
+             * granularity. The old tick+2 ms check tripped falsely on the N3 CP's 3.60 ms ring
+             * whenever a 1 ms tick rolled over between epochs (dropping ~1 ms without fill ->
+             * sync slip). */
             uint32_t end_lag = (g_warm_wr >= g_warm_rd_off) ? (g_warm_wr - g_warm_rd_off)
                                                             : (ring_len - g_warm_rd_off + g_warm_wr);
-            uint32_t el = XTASK_GET_TICK() - g_warm_tk + 2u;
+            uint32_t tk_el = XTASK_GET_TICK() - g_warm_tk;
             prev_wr = wr_off;
             dup2    = (int)g_warm_dup2;
             start_lag_b = lag;
             rd_off    = g_warm_rd_off;
             dma_total = lag;
-            if (el > 31u || end_lag + el * ((122880u << dup2) << wide_lag2) >= ring_len) {
+            uint32_t rate_b  = (206488u << dup2) << wide_lag2;
+            uint32_t est_adv = (uint32_t)(((uint64_t)(wr_cyc - g_warm_cyc) * rate_b) >> 20);
+            if (tk_el > 31u || wr_cyc == g_warm_cyc || end_lag + est_adv + 16384u >= ring_len) {
                 overruns    = 1u;
                 start_lag_b = ring_len;
                 rd_off      = wr_off;
@@ -2373,6 +2596,10 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         dma_total = (prev_wr >= rd_off) ? (prev_wr - rd_off) : 0u;
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
         if (use_cp) {
+#if !defined(TARGET_G3_1400)
+            if (use_dsp) (void)dsp_reset_state();
+            else
+#endif
             (void)cp_exec_job(CP_OP_RESET_STATE, 0u, 0u, 0u, 0u, 1u, NULL);
             g_cp_need_reseed = 1u;
         }
@@ -2493,7 +2720,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     REG32(0xE000EDFCu) |= (1u << 24); /* DEMCR.TRCENA */
     REG32(0xE0001000u) |= 1u;         /* DWT_CTRL.CYCCNTENA */
     const int      gap_fill     = ((flags & 8192u) && keep_dma_warm) ? 1 : 0;
-    const uint32_t unit_samps   = half_rate ? 8u : (use_cp ? 4u : 12u);  /* packer input granule */
+    const uint32_t unit_samps   = half_rate ? 8u : (use_dsp ? 16u : (use_cp ? 4u : 12u));  /* packer input granule */
     /* 15.36 MSPS x 8 B (x2 with dup2) at DWT 624 MHz (measured on G3 by djAI), self-calibrated below */
     const uint32_t rate_nom_q20 = (206488u << dup2) << wide_lag2;
     const uint32_t rate_i       = wide_lag2 ? 2u : (uint32_t)dup2;
@@ -2691,7 +2918,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         } else {
         take = avail_samps;
         if (take > rem_samps) take = rem_samps;
-        uint32_t max_take = use_cp ? 8192u : 8184u;
+        uint32_t max_take = use_dsp ? DSP_MAX_CHUNK : (use_cp ? 8192u : 8184u);
         if (take > max_take) take = max_take;
         {
             uint32_t slot_rem_out = tx_target - tx_fill;
@@ -2701,9 +2928,10 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         }
         uint32_t contig_samps = (ring_len - rd_off) >> samp_shift;
         if (take > contig_samps) take = contig_samps;
-        if (half_rate)   take &= ~7u;
-        else if (use_cp) take &= ~3u;
-        else             take = (take / 12u) * 12u;
+        if (half_rate)    take &= ~7u;
+        else if (use_dsp) take &= ~15u;
+        else if (use_cp)  take &= ~3u;
+        else              take = (take / 12u) * 12u;
         if (take == 0u) { rd_off = 0u; continue; }
         }
 
@@ -2730,6 +2958,46 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         } else
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
         if (use_cp) {
+#if !defined(TARGET_G3_1400)
+            if (use_dsp && !dup2) {
+                uint32_t dsp_ma = live_mean_abs;
+                if (dc_fit) {
+                    if (fm_ma_ab[0] == 0u) fm_ma_ab[0] = live_mean_abs;
+                    uint32_t off = 0u;
+                    while (off < take) {
+                        uint32_t len = take - off;
+                        if (len > DCF_TAKE) len = DCF_TAKE;
+                        uint32_t cut = 0u;
+                        const uint32_t *s = chunk_src + (off << 1);
+                        const uint32_t da = dcf_update(s, 2u, len, &dcf_a, &fm_dc_q10[0], &fm_dc_q10[1],
+                                                       &fm_ma_ab[0], &cut);
+                        if (cut) {
+                            len = (cut + 8u) & ~15u;
+                            if (len < 16u) len = 16u;
+                            if (len > take - off) len = take - off;
+                        }
+                        const uint32_t db = dual_mrc ? dcf_update(s + 1u, 2u, len, &dcf_b, &fm_dc_q10[2],
+                                                                  &fm_dc_q10[3], &fm_ma_ab[1], NULL) : 0u;
+                        if (!dsp_demod_chunk(s, (uint32_t *)((uint8_t *)out_ptr32 + off), len,
+                                             dual_mrc, 0, fm_dc_q10, fm_ma_ab, 0, 1, da, db, &dsp_ma)) {
+                            dma_frozen = 1;
+                            break;
+                        }
+                        off += len;
+                    }
+                    if (dma_frozen) break;
+                } else {
+                    if (!dsp_demod_chunk(chunk_src, out_ptr32, take, dual_mrc, 0,
+                                         fm_dc_q10, fm_ma_ab, (int)g_cp_need_reseed, 0, 0u, 0u, &dsp_ma)) {
+                        dma_frozen = 1;
+                        break;
+                    }
+                }
+                g_cp_need_reseed = 0u;
+                live_mean_abs = dsp_ma;
+            } else
+#endif
+            {
             uint32_t cpf = CP_FLG_CLICK_BLANK |
                            (dual_mrc ? CP_FLG_DUAL_MRC : 0u) |
                            (dup2 ? CP_FLG_DUP2 : 0u) |
@@ -2786,6 +3054,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 }
                 g_cp_need_reseed = 0u;
                 live_mean_abs = cp_ma;
+            }
             }
         } else
 #endif
@@ -2895,6 +3164,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         g_warm_rd_off    = rd_off;
         g_warm_wr        = prev_wr;
         g_warm_tk        = XTASK_GET_TICK();
+        g_warm_cyc       = last_poll_c;
         g_warm_dup2      = (uint8_t)dup2;
         for (uint32_t i = 0u; i < 5u; i++) g_warm_fm_state[i] = fm_state[i];
         for (uint32_t i = 0u; i < 4u; i++) g_warm_dc_q10[i]   = fm_dc_q10[i];

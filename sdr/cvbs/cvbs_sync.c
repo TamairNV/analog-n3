@@ -1,4 +1,5 @@
-/* cvbs_sync.c - stream access, H edges + levels, line grid, V-sync/parity, acquisition. */
+/* cvbs_sync.c - stream access, H edges + levels, line grid, V-sync/parity, acquisition.
+ * N3 crystal clamp & edge guards: Copyright (C) 2026 TamairNV (GPL-3.0-or-later). */
 #include "cvbs_int.h"
 #include "cvbs_math.h"
 
@@ -72,10 +73,10 @@ void cvbs_grid_fit(cvbs_t *d)
         if (n < 3) return;
         double den = n * sxx - sx * sx;
         if (n >= 24 && xmin < -60.0 && den > 1e-6 * (double)n * n * 3600.0) {
-            /* the period moves < 1 % (crystals): clamp the slope BEFORE the offset is taken through the centroid,
-             * else a near-degenerate fit (huge c1) threw the offset seconds away ("[desync] decoder wanted samples
-             * 665629 ms ahead", ~1 per 40 min on a steady bench link and 2 in a 36 s flight, 2026-12-15) */
-            const double cmax = d->L_nom * 0.01;
+            /* crystal oscillators stay well within +-503 ppm (real N3 measured -56 ppm; tinkerglass
+             * SYNC.md showed even 1500 ppm drift sheared weak pictures dark). Clamp slope before the
+             * offset is taken through the centroid so a near-degenerate fit cannot throw the offset. */
+            const double cmax = d->L_nom * 0.000503;
             c1 = (n * sxy - sx * sy) / den;
             if (c1 > cmax) c1 = cmax;
             if (c1 < -cmax) c1 = -cmax;
@@ -90,8 +91,8 @@ void cvbs_grid_fit(cvbs_t *d)
     }
     double a = cvbs_gt(d, ln) + c0, b = d->gb + c1;
     if (!(m_fabs(c0) < 0.25 * d->L_nom)) { d->st.grid_rej++; return; }   /* a real line never moves 1/4 line per strip (NaN too) */
-    if (b < d->L_nom * 0.99) b = d->L_nom * 0.99;
-    if (b > d->L_nom * 1.01) b = d->L_nom * 1.01;
+    if (b < d->L_nom * 0.999497) b = d->L_nom * 0.999497;
+    if (b > d->L_nom * 1.000503) b = d->L_nom * 1.000503;
     d->gl = ln;
     d->ga = a;
     d->gb = b;
@@ -99,6 +100,10 @@ void cvbs_grid_fit(cvbs_t *d)
 
 /* ---------------------------------------------------------------- one H edge */
 
+#define NZ_BINS 64       /* tip-noise histogram: |step| in codes, 63 = 63 or more (a fade either way) */
+#ifndef NZ_Q
+#define NZ_Q 4
+#endif
 /* 50 % falling sync edge nearest to `pred` within +-win, with the line's tip and back-porch medians.
  * Returns 1 if found and the levels look like a sync pulse of the tracked height. */
 int cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank,
@@ -111,12 +116,27 @@ int cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win,
     if (n > LRAW) return 0;
     if (s0 < 0 || !avail(v, (double)s0, (double)(s0 + n)) || cvbs_in_hole(v, (double)s0, (double)(s0 + n))) return 0;
     for (int i = 0; i < n; i++) x[i] = cvbs_vget(d, v, (uint64_t)(s0 + i));
-    {   /* FM noise on this line: mean |step| along the predicted sync tip (flat in a clean signal, whatever the picture) */
+    {   /* FM noise on this line: lower quartile of |x[i+1] - x[i]| and of |x[i+3] - x[i]| along the predicted sync tip (flat in a clean signal, whatever
+         * the picture). At the bottom of the band the tip often carries a beat with a spur, not noise: an fs/3 tone
+         * at 10.24 MSPS (+-35 codes: x[i+3] = x[i]) or a click (pair) every ~5 samples at 15.36. The
+         * mean |step| read both as a fade and hid ~2-10 % of clean rows, most of them at the top of the field. */
         const int ta = (int)(pred - (double)s0 + 1.0 * spu), tb = (int)(pred - (double)s0 + 3.8 * spu);
-        float s = 0.0f;
+        uint8_t h1[NZ_BINS], h3[NZ_BINS];                              /* codes are integers: count, don't sort */
+        for (int b = 0; b < NZ_BINS; b++) { h1[b] = 0; h3[b] = 0; }
         int k = 0;
-        for (int i = ta + 1; i < tb && i < n; i++) if (i > 0) { s += m_fabsf(x[i] - x[i - 1]); k++; }
-        *nz = k ? s / (float)k : -1.0f;
+        for (int i = ta > 0 ? ta : 0; i + 3 < tb && i + 3 < n && k < 250; i++, k++) {
+            int v1 = (int)m_fabsf(x[i + 1] - x[i]), v3 = (int)m_fabsf(x[i + 3] - x[i]);
+            h1[v1 < NZ_BINS ? v1 : NZ_BINS - 1]++;
+            h3[v3 < NZ_BINS ? v3 : NZ_BINS - 1]++;
+        }
+        /* lower quartile of both: a fade is noisy everywhere; a beat leaves clean steps (clicks) or clean lag-3 (fs/3) */
+        if (k) {
+            const int want = k / NZ_Q + 1;
+            int q1 = NZ_BINS - 1, q3 = NZ_BINS - 1;
+            for (int b = 0, c = 0; b < NZ_BINS; b++) { c += h1[b]; if (c >= want) { q1 = b; break; } }
+            for (int b = 0, c = 0; b < q1; b++) { c += h3[b]; if (c >= want) { q3 = b; break; } }
+            *nz = (float)(q1 < q3 ? q1 : q3);
+        }
 #ifdef NZ_RAW
         if (*nz > 20.0f) {
             fprintf(stderr, "raw @%lld nz %.1f:", (long long)(s0 + ta), *nz);
@@ -147,7 +167,7 @@ int cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win,
         }
         prev = cur;
     }
-    if (best < 0.0) return 0;
+    if (best < 0.0 || bestd > win) return 0;
 
     float tmp[160];
     int a = (int)(best + 1.0 * spu), b = (int)(best + 3.8 * spu), k = 0;

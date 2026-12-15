@@ -1,5 +1,6 @@
 /*
  * s2_sdr_daemon.c — Freestanding aarch64 Sparrow2 Internal SDR Engine for DJI Goggles N3.
+ * N3 port & dual-antenna CP engine: Copyright (C) 2026 TamairNV (https://github.com/TamairNV/analog-n3, GPL-3.0-or-later).
  *
  * Runs natively on N3 E3T Linux (ARM64 Cortex-A53, zero libc/libusb dependencies).
  * Bridges Sparrow2 USB 3.0 SuperSpeed (2ca3:1020 iface 10 / usb0bulk10, ep 0x0b/0x8b)
@@ -33,11 +34,29 @@ typedef unsigned long      size_t;
 
 #include "cvbs/cvbs.h"
 #include "dvr_mjpeg.h"
+#include "dvr_mp4.h"
 #include "sdr_gain.h"
 #include "../mods/mods/sdr-view/sdr_shm3.h"
 #include "../mods/analg3n_version.h"
+#include "s2_dsp_offload.h"
+
+/* Provenance: standard ELF note (survives strip; visible in readelf -n / strings) + SCCS ident */
+static const struct {
+    u32 namesz, descsz, type;
+    char name[12];
+    char desc[32];
+} s_n3_elf_note __attribute__((used, section(".note.analog_n3"), aligned(4))) = {
+    9u, 31u, 0x544e5633u,
+    "TamairNV\0\0\0",
+    "analog-n3:e3t_zv300:01.00.0900\0"
+};
+static const char __attribute__((used)) s_n3_ident[] =
+    "@(#)TamairNV/analog-n3 (e3t_zv300 01.00.0900) GPL-3.0-or-later";
+static const u32 __attribute__((used)) s_n3_tag[2] = { 0x544e5633u, 0x090037a1u };
 
 /* ---- Linux aarch64 syscall numbers ---- */
+#define SYS_dup3          24
+#define SYS_mknodat       33
 #define SYS_mkdirat       34
 #define SYS_unlinkat      35
 #define SYS_renameat      38
@@ -53,6 +72,8 @@ typedef unsigned long      size_t;
 #define SYS_futex         98
 #define SYS_nanosleep     101
 #define SYS_clock_gettime 113
+#define SYS_kill          129
+#define SYS_rt_sigaction  134
 #define SYS_setpriority   140
 #define SYS_sched_setscheduler 119
 #define FUTEX_WAKE         1u
@@ -65,7 +86,13 @@ typedef unsigned long      size_t;
 #define SYS_mmap          222
 #define CLONE_THREAD_FLAGS (0x00000100u | 0x00000200u | 0x00000400u | 0x00000800u | 0x00010000u)
 #define SYS_wait4         260
+#define SIGKILL           9
+#define SIGPIPE           13
+#define SIGTERM           15
 #define SIGCHLD           17
+#define WNOHANG           1
+#define O_NONBLOCK        04000
+#define S_IFIFO           0010000
 
 #define PROT_READ         1
 #define PROT_WRITE        2
@@ -152,6 +179,7 @@ struct linux_dirent64 {
 #define CMD_W32          3u
 #define CMD_READ_MEM     4u
 #define CMD_IQ_CAPTURE   5u
+#define CMD_W32_BATCH    8u
 #define CMD_TUNE_5G      9u
 #define CMD_SET_BW       10u
 #define CMD_SCAN_CH      11u
@@ -183,6 +211,8 @@ struct __attribute__((packed)) odji_rsp {
 #define PATH_ANALOG_CONF ODJI_DIR "/analog.conf"
 #define PATH_RF_SWITCH   ODJI_DIR "/s2_rf_switch.sh"
 #define PATH_RF_SWITCH_V "/vendor/odji/s2_rf_switch.sh"
+#define PATH_DSP_STAGE0  ODJI_DIR "/s2_dsp_stage0.bin"
+#define PATH_DSP_KERNEL  ODJI_DIR "/s2_dsp_fm.bin"
 #define PATH_CANVAS_BIN  "/tmp/odji-sdr-canvas.bin"
 #define PATH_CANVAS_TMP  "/tmp/odji-sdr-canvas.bin.tmp"
 #define PATH_SHM_BIN     "/tmp/odji-sdr-shm.bin"
@@ -282,6 +312,46 @@ static void set_rt_fifo(int prio)
      * tasks; the demod threads raise themselves, the DVR encoder stays background. */
     sc6(SYS_sched_setscheduler, 0, 1u /* SCHED_FIFO */ | 0x40000000u /* SCHED_RESET_ON_FORK */,
         (u64)&p, 0, 0, 0);
+}
+
+/* SCHED_FIFO with a CPU budget, for the demod and its row helpers. On the N3 (load average 12-18 from DJI
+ * services) CFS left the decode waiting for a CPU: dec_us 6.6 -> 14 ms and render 15x slower (t37 vs t38,
+ * 2026-12-15). But the N3 kernel's RTMON kills (signal 37) an RT thread that runs ~950 ms of a second, as the
+ * demod did on unlocked snow. So each thread checks its own CPU time (at most every 50 ms) and runs CFS nice -15
+ * for the rest of a 1 s window once it has used 700 ms of it; a normal 60 fps decode uses ~400 ms/s. */
+static volatile u32 g_rt_budget_drops = 0u;
+struct rt_budget { u64 win_t0, win_cpu0, last_chk; int rt, prio; };
+static u64 thread_cpu_us(void)
+{
+    struct timespec ts = {0, 0};
+    sc6(SYS_clock_gettime, 3 /* CLOCK_THREAD_CPUTIME_ID */, (u64)&ts, 0, 0, 0, 0);
+    return (u64)ts.tv_sec * 1000000ULL + (u64)ts.tv_nsec / 1000ULL;
+}
+static void rt_budget_init(struct rt_budget *b, int prio)
+{
+    b->prio = prio;
+    b->win_t0 = b->last_chk = now_us();
+    b->win_cpu0 = thread_cpu_us();
+    sc6(SYS_setpriority, 0, 0, (u64)(s64)-15, 0, 0, 0);   /* the CFS level while over budget */
+    set_rt_fifo(prio);
+    b->rt = 1;
+}
+static void rt_budget_tick(struct rt_budget *b)
+{
+    const u64 t = now_us();
+    if (t - b->last_chk < 50000ULL) return;
+    b->last_chk = t;
+    const u64 c = thread_cpu_us();
+    if (t - b->win_t0 >= 1000000ULL) {
+        b->win_t0 = t;
+        b->win_cpu0 = c;
+        if (!b->rt) { set_rt_fifo(b->prio); b->rt = 1; }
+    } else if (b->rt && c - b->win_cpu0 > 700000ULL) {
+        int p0 = 0;
+        sc6(SYS_sched_setscheduler, 0, 0u /* SCHED_OTHER */ | 0x40000000u, (u64)&p0, 0, 0, 0);
+        b->rt = 0;
+        __atomic_add_fetch(&g_rt_budget_drops, 1u, __ATOMIC_RELAXED);
+    }
 }
 
 static char *buf_str(char *p, const char *s) { while (*s) *p++ = *s++; *p = 0; return p; }
@@ -482,8 +552,12 @@ static void spec_discard(int fd);
 static void spec_reap_out(int fd);
 
 static volatile u32 g_cp_ready = 0u;  /* 1 = Sparrow2 CP 624 MHz hook booted & ready (CP_READY_MAGIC) */
-static volatile u32 g_cp_want  = 0u;  /* N3 opt-in (set-cp 0|1, default 0): request flag 64 on stream */
+static volatile u32 g_cp_want  = 1u;  /* N3 CP offload (set-cp 0|1, default 1): request flag 64 on stream */
+static volatile u32 g_cp_dup_ok = 1u;  /* set-cpdup / conf cp_dup=: CP DUAL accepts dup=1 beats (Mode 2 = 68.5% load) */
 static volatile u32 g_bb_cp    = 0u;  /* active CP offload state for the epoch currently in g_bb_ring */
+static volatile u32 g_dsp_ready = 0u; /* 1 = Sparrow2 CEVA-X PHY DSP 850 MHz kernel alive (DSP_READY_MAGIC) */
+static volatile u32 g_dsp_want  = 0u; /* N3 opt-in (set-dsp 0|1|reload): request flag 262144 on stream */
+static volatile u32 g_bb_dsp    = 0u; /* active CEVA-X DSP offload state for the epoch in g_bb_ring */
 
 static void close_sparrow2_bulk10(int fd)
 {
@@ -497,6 +571,8 @@ static void close_sparrow2_bulk10(int fd)
     g_spec_urb_live = 0; /* closing the fd kills any in-flight URB */
     __atomic_store_n(&g_cp_ready, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_bb_cp, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dsp_ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_bb_dsp, 0u, __ATOMIC_RELEASE);
     if (fd < 0) return;
     u32 iface = IFACE_BULK10;
     sys_ioctl(fd, USBDEVFS_RELEASEINTERFACE, &iface);
@@ -1092,14 +1168,37 @@ static u32 g_fps_win_cnt = 0u;
 static volatile u32 g_bb_nolink = 0u;
 /** When the last picture went out (render_live_video_band), for the [gap] log. */
 static u64 g_last_render_us = 0ULL;
+static u64 g_last_render_cpu = 0ULL;  /* demod thread CPU time (us) at the last render: [gap] tells starved from busy */
+static u64 g_last_render_bbwr = 0ULL; /* stream bytes in at the last render: [gap] tells a stalled stream */
+static volatile u64 g_bb_wr;          /* defined with the stream ring below */
 static u32 g_auto_ant_idx = 3u;  /* Start on RX1 (0x02), probe all 4 chains on lock */
 static s32 g_finetune_nf = 0;
 static volatile int g_locked_ntsc = 0;
 
 /* ---- Async Non-Blocking Analog MJPEG-in-AVI DVR Engine ----------------- */
-static u32              g_dvr_ring[2][CANVAS_W * CANVAS_H] __attribute__((aligned(64)));
-static dvr_u8           g_dvr_jpg[DVR_JPEG_CAP];
+#define DVR_SRC_MAX_H 288u
+#define DVR_RING_SLOTS 4u
+typedef struct {
+    u32  src_h;
+    int  aspect_16_9;
+    int  cvbs_ok;
+    int  show_banner;
+    int  rec_pill;
+    u32  ch_num;
+    u32  freq_mhz;
+    s32  sig_db;
+    u32  ant_sel;
+    u64  dvr_sec;
+    u64  ts_us;
+    char band_lbl[8];
+} dvr_job_meta_t;
+static u32              g_dvr_ring[DVR_RING_SLOTS][CANVAS_W * DVR_SRC_MAX_H] __attribute__((aligned(64)));
+static dvr_job_meta_t   g_dvr_meta[DVR_RING_SLOTS];
+static u32              g_dvr_canvas[CANVAS_W * CANVAS_H] __attribute__((aligned(64)));
+static dvr_u8           g_dvr_nv12[640u * 480u * 3u / 2u] __attribute__((aligned(64)));
+static dvr_u8           g_dvr_jpg[8u + DVR_JPEG_CAP + 4u];
 static dvr_idx_entry_t  g_dvr_idx[DVR_MAX_FRAMES];
+static dvr_u16          g_dvr_dt_ms[DVR_MAX_FRAMES];
 static u8               g_dvr_stack[65536u] __attribute__((aligned(16)));
 static volatile u32     g_dvr_wr = 0u;
 static volatile u32     g_dvr_rd = 0u;
@@ -1241,23 +1340,43 @@ static void draw_osd_640(u32 *dst, int cvbs_ok, const char *band_lbl, u32 ch_num
     }
 }
 
-/* DVR encodes the 640x360 composed canvas AFTER shm3_commit so it never delays the OLED. */
-static void dvr_submit_video(int cvbs_ok, const s8 *bb, u32 nbytes, u32 seq,
+/* DVR copies raw native field rows AFTER shm3_commit (~0.2 ms) and leaves all scaling/OSD/JPEG
+ * to the background DVR thread so recording never stalls the RT demod thread or live OLED. */
+static void dvr_submit_video(u32 shm_slot, u32 shm_rows, int cvbs_ok,
                              const char *band_lbl, u32 ch_num, u32 freq_mhz, s32 sig_db,
                              u32 ant_sel, int show_banner, int rec_pill, u64 dvr_sec)
 {
-    if (!g_dvr_thread_ok || !__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE)) return;
+    if (!g_dvr_thread_ok || !__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) || !g_shm) return;
     u32 wr = __atomic_load_n(&g_dvr_wr, __ATOMIC_RELAXED);
     u32 rd = __atomic_load_n(&g_dvr_rd, __ATOMIC_ACQUIRE);
-    if ((wr - rd) >= 2u) return; /* SD busy: never stall live FPV feed! */
-    u32 *dst = g_dvr_ring[wr & 1u];
-    if (cvbs_ok) {
-        cvbs_blit_640x360(g_cv, dst, g_aspect_16_9);
-    } else {
-        draw_static_rows(dst, CANVAS_W, CANVAS_W, g_aspect_16_9 ? 0u : 80u,
-                         g_aspect_16_9 ? CANVAS_W : (CANVAS_W - 80u), 0u, CANVAS_H, seq, bb, nbytes);
+    if ((wr - rd) >= DVR_RING_SLOTS) return; /* DVR busy: drop recording frame, never stall live FPV feed! */
+    u32 idx = wr & (DVR_RING_SLOTS - 1u);
+    u32 step = (shm_rows > DVR_SRC_MAX_H) ? 2u : 1u;
+    u32 out_h = shm_rows / step;
+    if (out_h == 0u) return;
+    if (out_h > DVR_SRC_MAX_H) out_h = DVR_SRC_MAX_H;
+    const u32 *src_base = g_shm->pixels[shm_slot];
+    u64 *dst64 = (u64 *)g_dvr_ring[idx];
+    for (u32 y = 0u; y < out_h; y++) {
+        const u64 *s64 = (const u64 *)(src_base + (y * step) * SHM3_MAX_W);
+        u64 *d64 = dst64 + y * (CANVAS_W >> 1);
+        for (u32 x = 0u; x < (CANVAS_W >> 1); x++) d64[x] = s64[x];
     }
-    draw_osd_640(dst, cvbs_ok, band_lbl, ch_num, freq_mhz, sig_db, ant_sel, show_banner, rec_pill, dvr_sec);
+    dvr_job_meta_t *m = &g_dvr_meta[idx];
+    m->src_h = out_h;
+    m->aspect_16_9 = g_aspect_16_9;
+    m->cvbs_ok = cvbs_ok;
+    m->show_banner = show_banner;
+    m->rec_pill = rec_pill;
+    m->ch_num = ch_num;
+    m->freq_mhz = freq_mhz;
+    m->sig_db = sig_db;
+    m->ant_sel = ant_sel;
+    m->dvr_sec = dvr_sec;
+    m->ts_us = now_us();
+    u32 bi = 0u;
+    if (band_lbl) { while (bi < 7u && band_lbl[bi]) { m->band_lbl[bi] = band_lbl[bi]; bi++; } }
+    m->band_lbl[bi] = 0;
     __atomic_store_n(&g_dvr_wr, wr + 1u, __ATOMIC_RELEASE);
     sc6(SYS_futex, (u64)&g_dvr_wr, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
 }
@@ -1269,15 +1388,22 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
     u64 tnow = now_us();
     if (g_last_render_us != 0ULL && tnow - g_last_render_us >= 250000ULL) {
         /* the screen held one picture this long: say so, the cause is in the lines around it */
-        char gb[96], *gp = gb;
+        char gb[160], *gp = gb;
         gp = buf_str(gp, "[gap] no new picture for ");
         gp = buf_u64(gp, (tnow - g_last_render_us) / 1000ULL);
         gp = buf_str(gp, " ms, nolink=");
         gp = buf_u64(gp, (u64)__atomic_load_n(&g_bb_nolink, __ATOMIC_RELAXED));
+        /* demod CPU in the gap (low = it was off-CPU / waiting) and stream KiB in (~ 1200 KiB/s at 10.24 MSPS) */
+        gp = buf_str(gp, " cpu_ms=");
+        gp = buf_u64(gp, (thread_cpu_us() - g_last_render_cpu) / 1000ULL);
+        gp = buf_str(gp, " in_kb=");
+        gp = buf_u64(gp, (__atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED) - g_last_render_bbwr) >> 10);
         *gp++ = '\n';
         sys_write(1, gb, (size_t)(gp - gb));
     }
     g_last_render_us = tnow;
+    g_last_render_cpu = thread_cpu_us();
+    g_last_render_bbwr = __atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED);
     if (g_fps_win_us == 0ULL) {
         g_fps_win_us = tnow;
         g_fps_win_cnt = 1u;
@@ -1364,11 +1490,13 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
     }
 
     u32 slot;
+    u32 shm_rows = 0u;
     if (cvbs_ok) {
         int rows = 0, frame_h = 0;
         unsigned fmt = 0u;
         native_geom(&rows, &frame_h, &fmt);
         if (rows > (int)SHM3_MAX_H) rows = (int)SHM3_MAX_H;
+        shm_rows = (u32)rows;
         if (!(g_stage_open && g_stage_vsc == g_field_seq &&
               g_stage_total == (u32)rows && g_stage_fmt == (u32)fmt)) {
             g_stage_slot = shm3_begin(CVBS_W, (u32)rows, (u32)frame_h, (u32)fmt);
@@ -1380,6 +1508,7 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         }
     } else {
         u32 fh = g_locked_ntsc ? 480u : 576u;
+        shm_rows = fh;
         slot = shm3_begin(CVBS_W, fh, fh, 0u);
         draw_static_rows(g_shm->pixels[slot], SHM3_MAX_W, CVBS_W, 0u, CVBS_W, 0u, fh,
                          seq, bb, nbytes);
@@ -1395,7 +1524,7 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         }
     }
     shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta);
-    dvr_submit_video(cvbs_ok, bb, nbytes, seq, band_lbl, ch_num, freq_mhz, sig_db, ant_sel,
+    dvr_submit_video(slot, shm_rows, cvbs_ok, band_lbl, ch_num, freq_mhz, sig_db, ant_sel,
                      show_banner, rec_pill, dvr_sec);
 }
 
@@ -1640,6 +1769,155 @@ static inline u32 cp_offload_active(void)
     if (__atomic_load_n(&g_n3_0900, __ATOMIC_ACQUIRE))
         return __atomic_load_n(&g_cp_want, __ATOMIC_ACQUIRE) ? 1u : 0u;
     return 1u;
+}
+static inline u32 dsp_offload_active(void)
+{
+    if (!__atomic_load_n(&g_dsp_ready, __ATOMIC_ACQUIRE)) return 0u;
+    return __atomic_load_n(&g_dsp_want, __ATOMIC_ACQUIRE) ? 1u : 0u;
+}
+
+/* 104-byte Thumb-2 L1C2 volatile DSP-reset trampoline (N3 01.00.0900 SHARERAM 0x73068080).
+ * Hooked at 0x73029EBC (bl 0x730528ba -> bl 0x73068080); executes L1C-private 0x50013090/94
+ * DSP reset pulse on demand when AP writes DSP_STAGE0_ADDR to 0x7124FFF4, then clears it. */
+static const u32 g_dsp_l1c_tramp[26] = {
+    0x4c16b51fu, 0x30016860u, 0x68206060u, 0x4a14b308u,
+    0x60504b14u, 0x60912101u, 0x0100f242u, 0xd1fd3901u,
+    0x60192103u, 0x0100f242u, 0xd1fd3901u, 0x60592103u,
+    0x0100f242u, 0xd1fd3901u, 0x60912100u, 0x0100f242u,
+    0xd1fd3901u, 0x60d12120u, 0x60212100u, 0x300168a0u,
+    0xe8bd60a0u, 0xf7ea401fu, 0x0000bbf0u, 0x2004fff4u,
+    0x500d0000u, 0x50013090u,
+};
+
+static int s2_w32_batch(int fd, const u32 *kv, u32 npairs)
+{
+    if (g_spec_pending && spec_consume(fd, 3000) != 0) return -1;
+    while (npairs > 0u) {
+        u32 n = npairs > 60u ? 60u : npairs;
+        u8 pkt[sizeof(struct odji_req) + 60u * 8u];
+        struct odji_req *req = (struct odji_req *)pkt;
+        req->magic = ODJI_MAGIC;
+        req->cmd   = CMD_W32_BATCH;
+        req->a0    = n;
+        req->a1    = 0u;
+        req->a2    = 0u;
+        req->a3    = 0u;
+        u32 *dst = (u32 *)(pkt + sizeof(struct odji_req));
+        for (u32 i = 0u; i < n * 2u; i++) dst[i] = kv[i];
+        u32 plen = (u32)sizeof(struct odji_req) + n * 8u;
+        if (bulk_xfer(fd, EP_OUT, pkt, plen, 2000) != (s64)plen) return -1;
+        struct odji_rsp rsp;
+        if (bulk_read_exact(fd, (u8 *)&rsp, sizeof(rsp), 2000) != 0) return -1;
+        if (rsp.magic != ODJI_MAGIC || rsp.cmd != CMD_W32_BATCH || rsp.status != n) return -1;
+        kv += n * 2u;
+        npairs -= n;
+    }
+    return 0;
+}
+
+static int dsp_upload_words(int fd, u32 dst_addr, const u32 *words, u32 nwords)
+{
+    u32 kv[120];
+    u32 off = 0u;
+    while (off < nwords) {
+        u32 n = nwords - off;
+        if (n > 60u) n = 60u;
+        for (u32 i = 0u; i < n; i++) {
+            kv[i * 2u + 0u] = dst_addr + (off + i) * 4u;
+            kv[i * 2u + 1u] = words[off + i];
+        }
+        if (s2_w32_batch(fd, kv, n) != 0) return -1;
+        off += n;
+    }
+    return 0;
+}
+
+static int dsp_upload_file(int fd, const char *path, u32 dst_addr, u32 max_bytes)
+{
+    static u8 fbuf[28672]; /* up to 28 KiB DSP binary */
+    if (max_bytes > sizeof(fbuf)) max_bytes = (u32)sizeof(fbuf);
+    s64 ffd = sys_open(path, O_RDONLY, 0);
+    if (ffd < 0) return -1;
+    u32 tot = 0u;
+    while (tot < max_bytes) {
+        s64 n = sys_read((int)ffd, fbuf + tot, max_bytes - tot);
+        if (n <= 0) break;
+        tot += (u32)n;
+    }
+    sys_close((int)ffd);
+    if (tot < 16u) return -2;
+    while (tot & 3u) fbuf[tot++] = 0u;
+    return dsp_upload_words(fd, dst_addr, (const u32 *)fbuf, tot >> 2);
+}
+
+static int dsp_boot_load(int fd, int force_reload)
+{
+    if (fd < 0) return -1;
+    struct odji_rsp rsp;
+    u32 magic = 0u, rb = 0u;
+    if (s2_cmd(fd, CMD_R32, DSP_CTRL_ADDR, 1u, 0, 0, &rsp, &magic, 4u, 1000) != 0 || rsp.len < 4u)
+        return -1;
+    if (magic == DSP_READY_MAGIC && !force_reload) {
+        __atomic_store_n(&g_dsp_ready, 1u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if (dsp_upload_file(fd, PATH_DSP_STAGE0, DSP_STAGE0_ADDR, 1024u) != 0) {
+        err_str("[dsp] failed to upload " PATH_DSP_STAGE0 "\n");
+        return -2;
+    }
+    if (dsp_upload_file(fd, PATH_DSP_KERNEL, DSP_STAGE1_ADDR, 27648u) != 0) {
+        err_str("[dsp] failed to upload " PATH_DSP_KERNEL "\n");
+        return -3;
+    }
+    if (magic == DSP_READY_MAGIC && force_reload) {
+        /* Hot-reload in place via op=3 (jumps to Stage-0 at 0x733B7000 -> PDMA -> PTCM 0x29100) */
+        u32 seq = 0u;
+        s2_cmd(fd, CMD_R32, DSP_CTRL_ADDR + 0x0cu, 1u, 0, 0, &rsp, &seq, 4u, 1000);
+        u32 kv[8] = {
+            DSP_CTRL_ADDR + 0x00u, 0u,
+            DSP_CTRL_ADDR + 0x14u, DSP_OP_HOT_RELOAD,
+            DSP_CTRL_ADDR + 0x0cu, seq + 1u,
+        };
+        if (s2_w32_batch(fd, kv, 3u) != 0) return -4;
+    } else {
+        /* Cold boot via volatile L1C2 DSP-reset trampoline (N3 01.00.0900) */
+        u32 hookw = 0u;
+        if (s2_cmd(fd, CMD_R32, DSP_L1C_HOOK_ADDR, 1u, 0, 0, &rsp, &hookw, 4u, 1000) != 0 || rsp.len < 4u)
+            return -5;
+        if (hookw != DSP_L1C_HOOK_ORIG && hookw != DSP_L1C_HOOK_PATCH) {
+            err_str("[dsp] unsupported L1C hook word (not N3 01.00.0900)\n");
+            return -6;
+        }
+        if (dsp_upload_words(fd, DSP_L1C_TRAMP_ADDR, g_dsp_l1c_tramp, 26u) != 0) return -7;
+        u32 prep[10] = {
+            DSP_L1C_TRIG_ADDR,     0u,
+            DSP_CTRL_ADDR + 0x00u, 0u,
+            DSP_CTRL_ADDR + 0x0cu, 0u,
+            DSP_CTRL_ADDR + 0x10u, 0u,
+            DSP_L1C_HOOK_ADDR,     DSP_L1C_HOOK_PATCH,
+        };
+        if (s2_w32_batch(fd, prep, 5u) != 0) return -8;
+        if (s2_cmd(fd, CMD_W32, DSP_L1C_TRIG_ADDR, DSP_STAGE0_ADDR, 0, 0, &rsp, &rb, 4u, 1000) != 0)
+            return -9;
+    }
+    for (u32 t = 0u; t < 20u; t++) {
+        sleep_ms(10u);
+        u32 st[4] = {0};
+        if (s2_cmd(fd, CMD_R32, DSP_CTRL_ADDR, 4u, 0, 0, &rsp, st, sizeof(st), 1000) == 0 &&
+            rsp.len >= 16u && st[0] == DSP_READY_MAGIC) {
+            __atomic_store_n(&g_dsp_ready, 1u, __ATOMIC_RELEASE);
+            char db[128], *dp = db;
+            dp = buf_str(dp, "[dsp] CEVA-X PHY DSP ONLINE build=0x");
+            dp = buf_hex16(dp, st[1] >> 16); dp = buf_hex16(dp, st[1]);
+            dp = buf_str(dp, " hb="); dp = buf_u64(dp, (u64)st[2]);
+            *dp++ = '\n'; *dp = 0;
+            out_str(db);
+            return 0;
+        }
+    }
+    __atomic_store_n(&g_dsp_ready, 0u, __ATOMIC_RELEASE);
+    err_str("[dsp] CEVA-X PHY DSP boot timeout (magic not seen)\n");
+    return -10;
 }
 static volatile u32 g_inline_gain    = 1u;  /* see request_rf_gain_idx */
 static s32          g_gain_pending   = -1;  /* inline gain step for the next stream request */
@@ -2047,6 +2325,14 @@ static int probe_hook_live(int *fdp)
             __atomic_store_n(&g_cp_ready, 0u, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&g_bb_cp, cp_offload_active(), __ATOMIC_RELEASE);
+        u32 dsp_rdy = 0u;
+        if (s2_cmd(*fdp, CMD_R32, DSP_CTRL_ADDR, 1u, 0, 0, &rsp, &dsp_rdy, 4u, 500) == 0 &&
+            rsp.len >= 4u && dsp_rdy == DSP_READY_MAGIC) {
+            __atomic_store_n(&g_dsp_ready, 1u, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&g_dsp_ready, 0u, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&g_bb_dsp, dsp_offload_active(), __ATOMIC_RELEASE);
         return 1;
     }
     close_sparrow2_bulk10(*fdp);
@@ -2054,6 +2340,8 @@ static int probe_hook_live(int *fdp)
     g_rf_hooked = 0;
     __atomic_store_n(&g_cp_ready, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_bb_cp, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dsp_ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_bb_dsp, 0u, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -2169,6 +2457,11 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
             }
         } else if (starts_with(line, "rx_bw=")) {
             g_rx_bw20 = (parse_dec(line + 6) == 10) ? 0 : 1;
+        } else if (starts_with(line, "cp=")) {
+            /* analog.conf cp=0|1: second-core (CP) demod at boot; it still needs $ODJI_DIR/n3_cp to load */
+            __atomic_store_n(&g_cp_want, (parse_dec(line + 3) != 0) ? 1u : 0u, __ATOMIC_RELEASE);
+        } else if (starts_with(line, "cp_dup=")) {
+            g_cp_dup_ok = (parse_dec(line + 7) != 0) ? 1u : 0u;
         } else if (starts_with(line, "luma_sharp=")) {
             s32 sp = parse_dec(line + 11);
             g_sharp_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
@@ -2185,7 +2478,12 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
             }
         } else if (starts_with(line, "antenna=")) {
             int v = parse_dec(line + 8);
-            if (v >= 0 && v <= 8) *ant = (v >= 5) ? 5u : (u32)v;
+            if (v == 5) {   /* saved menu "DUAL": DUAL 2+3 needs the CP (M7 cannot keep up) */
+                __atomic_store_n(&g_cp_want, 1u, __ATOMIC_RELEASE);
+                *ant = 5u;
+            } else if (v >= 0 && v <= 8) {
+                *ant = (v >= 5) ? 5u : (u32)v;
+            }
         } else if (starts_with(line, "fine_tune=") || starts_with(line, "finetune=")) {
             /* The menu saves "fine_tune=" (auto | -3..3 MHz); "finetune=" is the old key. AUTO is
              * the nominal channel for now (no carrier tracking yet). 1 nf step = 1 MHz. */
@@ -2400,6 +2698,8 @@ static volatile u32 g_dcfit = 1u;  /* N3: on (640/640 clean strips measured with
  * again, because the N3 L1C takes a new bandwidth only at a tune. */
 #define FM_FLAG_WIDE20  32768u
 #define FM_FLAG_RING_LK 65536u   /* RXDFE ring in AP LK-SRAM 0x61100000 (512 KiB, 1 antenna) */
+#define FM_FLAG_SEIZE_LIVE 131072u /* the seize fix (or zero-seize stub) is live: the CP may use the 9.30 ms ring */
+#define FM_FLAG_DSP_OFFLOAD 262144u /* Sparrow2 CEVA-X PHY DSP 850 MHz vector CORDIC + 2-ant MRC offload */
 static volatile int g_ring_lk = 1;      /* 1 = LK-SRAM ring (set-ringlk 0|1); default since 2026-12-12 */
 static int g_bw_applied = 4;            /* bandwidth code of the last setup (4 = 10 MHz, 5 = 20 MHz) */
 static u32 g_bw20_base = 0u;            /* asel base of the RXDFE pair that ticks at bw=5: 0 = 2/3, 2 = 0/1 */
@@ -2632,22 +2932,37 @@ static void bb_resume_worker(void)
  * @param cur  current NF reported by CMD_TUNE_5G (tres[0])
  * @param nf   NF that was requested
  */
+static void dsp_auto_boot_if_wanted(int fd, u32 cur, u32 nf)
+{
+    if (fd < 0 || cur != nf || __atomic_load_n(&g_dsp_ready, __ATOMIC_ACQUIRE)) return;
+    int auto_dsp = __atomic_load_n(&g_dsp_want, __ATOMIC_ACQUIRE) ? 1 : 0;
+    if (!auto_dsp) {
+        s64 dfd = sys_open(ODJI_DIR "/n3_dsp_auto", O_RDONLY, 0);
+        if (dfd >= 0) { sys_close((int)dfd); auto_dsp = 1; }
+    }
+    if (auto_dsp && dsp_boot_load(fd, 0) == 0) {
+        __atomic_store_n(&g_dsp_want, 1u, __ATOMIC_RELEASE);
+    }
+}
+
 static void seize_apply(int fd, u32 cur, u32 nf)
 {
     struct odji_rsp rsp;
     u32 w = 0u, rb = 0u;
-    if (fd < 0 || g_seize_on || g_seize_stub) return;
+    if (fd < 0) return;
+    if (g_seize_on || g_seize_stub) { dsp_auto_boot_if_wanted(fd, cur, nf); return; }
     if (s2_cmd(fd, CMD_R32, SEIZE_ADDR, 1u, 0, 0, &rsp, &w, 4u, 1000) != 0 || rsp.len < 4u) return;
     if (w == SEIZE_STOCK || w == SEIZE_PATCH || w == SEIZE_STUB) g_n3_0900 = 1;
     if (w == SEIZE_STUB) {
         if (!g_seize_stub) out_str("[seize] N3 zero-seize stub active (retunes stay instant)\n");
         g_seize_stub = 1;
+        dsp_auto_boot_if_wanted(fd, cur, nf);
         return;
     }
-    if (w == SEIZE_PATCH) { g_seize_on = 1; return; }
+    if (w == SEIZE_PATCH) { g_seize_on = 1; dsp_auto_boot_if_wanted(fd, cur, nf); return; }
     if (w != SEIZE_STOCK || cur != nf) return;
     s64 ffd = sys_open(ODJI_DIR "/n3_seize_fix", O_RDONLY, 0);
-    if (ffd < 0) return;
+    if (ffd < 0) { dsp_auto_boot_if_wanted(fd, cur, nf); return; }
     sys_close((int)ffd);
     if (s2_cmd(fd, CMD_W32, SEIZE_ADDR, SEIZE_PATCH, 0, 0, &rsp, &rb, 4u, 2000) == 0 && rb == SEIZE_PATCH) {
         g_seize_on = 1;
@@ -2655,6 +2970,7 @@ static void seize_apply(int fd, u32 cur, u32 nf)
     } else {
         out_str("[seize] write failed, left stock\n");
     }
+    dsp_auto_boot_if_wanted(fd, cur, nf);
 }
 
 /** N3 CH0 RFIC gain (feeds ANT2/ANT3): r25 << 8 | r2d. The stock tune leaves 0x48/0x47 (rf_nvram gain table
@@ -2694,8 +3010,10 @@ static s32 g_ch0_page = -1;            /* CH0 r7c as found at the last gain appl
 static u32 g_ch0_pending = 0u;         /* inline CH0 gain word for the next CMD_IQ_FIELD_FM, 0 = none */
 static int g_ch0_agc = 1;
 static int g_ch0_idx = -1, g_ch0_top = -1;
+static volatile s32 g_ch0_atten_db = 0;   /* N3 CH0 AGC attenuation (dB relative to ref idx 4) for RSSI */
 static u32 g_ch0_hi = 0u, g_ch0_lo = 0u, g_ch0_hold = 0u;
-static u32 g_ch0_agc_pk_hi = 500u, g_ch0_agc_pk_lo = 180u;
+static u32 g_ch0_agc_pk_hi = 620u, g_ch0_agc_pk_lo = 130u;
+static void n3_ch0_update_atten(void);
 
 static int n3_ch0_tab_idx(u32 r25)
 {
@@ -2756,6 +3074,7 @@ static void n3_ch0_set_idx(int fd, int i)
     n3_ch0_spi_write(fd, 0x2du, N3_CH0_TAB[i + 1]);
     n3_ch0_page_restore(fd, pg);
     g_ch0_idx = i;
+    n3_ch0_update_atten();
 }
 
 /* Learned gain-step size. The CH0 table is not uniform: around idx 4..8 one step is ~5-6 dB, elsewhere ~1.5 dB, so
@@ -2781,6 +3100,25 @@ static void n3_ch0_db10_init(void)
     g_ch0_db10_ready = 1;
 }
 
+/** Publish total CH0 attenuation relative to ref idx 4 (0x12/0x11) for compute_rssi_dbm(). */
+static void n3_ch0_update_atten(void)
+{
+    const int idx = g_ch0_idx;
+    if (idx < 0) {
+        __atomic_store_n(&g_ch0_atten_db, 0, __ATOMIC_RELAXED);
+        return;
+    }
+    n3_ch0_db10_init();
+    const int ref = 4;
+    s32 db10 = 0;
+    if (idx >= ref) {
+        for (int j = ref; j < idx && j <= CH0_AGC_MAX_IDX; j++) db10 += g_ch0_db10[j];
+    } else {
+        for (int j = idx; j < ref; j++) db10 -= g_ch0_db10[j];
+    }
+    __atomic_store_n(&g_ch0_atten_db, (db10 + (db10 >= 0 ? 5 : -5)) / 10, __ATOMIC_RELAXED);
+}
+
 /** Learn the real step size from the first settled peak after a step. */
 static void n3_ch0_learn(u32 pk)
 {
@@ -2804,6 +3142,7 @@ static void n3_ch0_learn(u32 pk)
         if (want > 80) want = 80;
         g_ch0_db10[j] = (s16)((g_ch0_db10[j] + want + 1) / 2);
     }
+    n3_ch0_update_atten();
 }
 
 /** CH0 AGC, once per stream epoch with the epoch's I/Q peak. In flight the peak swings ~40 dB in a fraction of
@@ -2879,6 +3218,7 @@ static void n3_ch0_agc(int fd, u32 pk)
     if (g_ch0_inline && g_ch0_page >= 0) {     /* applied by the hook at the next epoch start: no USB stall */
         g_ch0_pending = 0x20000000u | ((u32)g_ch0_page << 16) | ((u32)N3_CH0_TAB[ni] << 8) | N3_CH0_TAB[ni + 1];
         g_ch0_idx = ni;
+        n3_ch0_update_atten();
     } else {
         n3_ch0_set_idx(fd, ni);
         g_ch0_hold = 1u;
@@ -2898,6 +3238,7 @@ static void n3_ch0_gain_apply(int fd)
 {
     g_ch0_retry = 0u;
     g_ch0_idx = -1;
+    n3_ch0_update_atten();
     g_ch0_m_pk = 0u;
     g_tpl_n = -1;   /* a tune may follow a fresh setup: find the stock gain templates again */
     if (fd < 0 || !g_n3_0900 || g_ch0_gain == 0u) return;
@@ -2925,6 +3266,7 @@ static void n3_ch0_gain_apply(int fd)
     n3_ch0_page_restore(fd, pg);
     g_ch0_top = n3_ch0_tab_idx(g_ch0_gain >> 8);
     g_ch0_idx = (a >= 0 && (u32)a == (g_ch0_gain >> 8)) ? g_ch0_top : -1;
+    n3_ch0_update_atten();
     /* Hand the same gain to the hook inline (next stream command, no extra USB): the hook keeps the stock
      * L1C CH0 gain templates at this value from then on (n3_tpl_patch in s2_ap_hook.c). */
     if (g_ch0_idx >= 0 && g_ch0_inline)
@@ -3206,12 +3548,14 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const str
     }
     /* Fallback for non-2048 B USB framing (e.g. N3): 16 KiB (1.07 ms) live streaming reads */
     static u8 s_fb_chunk[16384u] __attribute__((aligned(64)));
+    u32 zlp_n = 0u;
     while (got < total) {
         u32 rem = total - got;
         u32 chunk = rem > sizeof(s_fb_chunk) ? (u32)sizeof(s_fb_chunk) : rem;
         s64 n = bulk_xfer(fd, EP_IN, s_fb_chunk, chunk, timeout_ms);
         if (n < 0) { STREAM_FAIL(16u, n); g_stream_err_got = got; return -1; }
-        if (n == 0) continue;
+        if (n == 0) { if (++zlp_n > 16u) { STREAM_FAIL(16u, 0); g_stream_err_got = got; return -1; } continue; }
+        zlp_n = 0u;
         bb_ring_push(s_fb_chunk, (u32)n);
         got += (u32)n;
     }
@@ -3276,19 +3620,27 @@ static void spec_discard(int fd)
 
 static void par_helper_loop(int id)
 {
-    sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0);
-    set_rt_fifo(2);
+    /* SCHED_FIFO 2 under a CPU budget (rt_budget_tick): DJI's N3 kernel RTMON sends signal 37 (fatal) to an
+     * RT thread hitting ~950 ms/s (seen on unlocked snow); plain CFS made the render 15x slower. */
+    struct rt_budget rb;
+    rt_budget_init(&rb, 2);
     u32 seen = 0u;
     for (;;) {
+        rt_budget_tick(&rb);
         u32 g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
         if (g == seen) {
-            /* stay hot ~100 us: the next parfor of the strip follows within that, so no futex sleep/wake per dispatch */
-            u64 f, t0, t;
-            __asm__ volatile("mrs %0, cntfrq_el0\n\tmrs %1, cntvct_el0" : "=r"(f), "=r"(t0));
-            do {
-                __asm__ volatile("yield\n\tmrs %0, cntvct_el0" : "=r"(t) :: "memory");
-                g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
-            } while (g == seen && __atomic_load_n(&g_par_hot, __ATOMIC_RELAXED) && t - t0 < f / 10000u);
+            /* stay hot ~100 us: the next parfor of the strip follows within that, so no futex sleep/wake per dispatch.
+             * Not while SCHED_FIFO: an RT spin is never preempted by CFS, so two helpers spinning through every
+             * decode held ~1 CPU from DJI's services; over ~15 min of CP DUAL page faults took 230 ms, dji_sys died
+             * (SIGPIPE) and init killed its group with this daemon (t41 soak, 2026-12-15). An RT wake is fast anyway. */
+            if (!rb.rt) {
+                u64 f, t0, t;
+                __asm__ volatile("mrs %0, cntfrq_el0\n\tmrs %1, cntvct_el0" : "=r"(f), "=r"(t0));
+                do {
+                    __asm__ volatile("yield\n\tmrs %0, cntvct_el0" : "=r"(t) :: "memory");
+                    g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
+                } while (g == seen && __atomic_load_n(&g_par_hot, __ATOMIC_RELAXED) && t - t0 < f / 10000u);
+            }
             if (g == seen) {
                 futex_wait(&g_par_kick[id], seen);
                 continue;
@@ -3420,7 +3772,7 @@ static int cpu_has_fp16(void)
 
 static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
 {
-    u32 cp_on   = __atomic_load_n(&g_bb_cp, __ATOMIC_ACQUIRE);
+    u32 cp_on   = __atomic_load_n(&g_bb_cp, __ATOMIC_ACQUIRE) | __atomic_load_n(&g_bb_dsp, __ATOMIC_ACQUIRE);
     /* N3: at bw=5 the ring still runs at 15.36 MSPS (the G3's is 30.72), so the hook's lag-2 path (flag 32768)
      * gave 7.68 MSPS that the decoder read as 15.36: diagonal sync bars (bbdump 2026-12-14 decodes clean at 7.68).
      * 20 MHz on the N3 = the wider RF filter through the usual 3:2 10.24 MSPS path. */
@@ -3467,6 +3819,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
 static s32 compute_rssi_dbm(u32 pk_iq)
 {
     s32 gain_atten_db = (g_rf_gain_idx >= 13) ? -5 : ((12 - g_rf_gain_idx) * 2);
+    if (g_n3_0900) gain_atten_db += __atomic_load_n(&g_ch0_atten_db, __ATOMIC_RELAXED);
     s32 dbm = -112 + approx_20log10(pk_iq * 6u + 1u) - 10 + gain_atten_db;
     if (dbm < -115) dbm = -115;
     if (dbm > -20)  dbm = -20;
@@ -3528,10 +3881,12 @@ static void demod_worker_main(void)
     u64 p_q_us = 0ULL;   /* stream ahead of the decoder when it starts the closing step */
     u64 step_need = 0ULL;
 
-    sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0); /* high demod priority below USB3 reaper (-16) */
-    set_rt_fifo(2);
+    /* SCHED_FIFO 2 below the USB3 reaper (3), under a CPU budget: see rt_budget_tick */
+    struct rt_budget rb;
+    rt_budget_init(&rb, 2);
 
     for (;;) {
+        rt_budget_tick(&rb);
         if (__atomic_load_n(&g_bb_pause_req, __ATOMIC_ACQUIRE) ||
             !__atomic_load_n(&g_bb_active, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&g_bb_paused, 1u, __ATOMIC_RELEASE);
@@ -3591,6 +3946,7 @@ static void demod_worker_main(void)
             epoch_us = now_us();
             demod_ensure_config(cur_vmode, do_reset, cur_ant);
             cvbs_reset(g_cv);
+            conc_seen = 0u;
         } else {
             demod_ensure_config(cur_vmode, 0, cur_ant);
         }
@@ -3626,6 +3982,7 @@ static void demod_worker_main(void)
                     out_str(d2);
                 }
                 cvbs_reset(g_cv);
+                conc_seen = 0u;
                 field_rows = 0;
                 g_stage_open = 0;
                 continue;
@@ -3686,7 +4043,7 @@ static void demod_worker_main(void)
         if (o.field_done) {
             int rows = 0;
             cvbs_field(g_cv, &rows, NULL);
-            const u32 conc = st->rows_concealed - conc_seen;
+            const u32 conc = (st->rows_concealed >= conc_seen) ? (st->rows_concealed - conc_seen) : 0u;
             conc_seen = st->rows_concealed;
             p_conc += conc;
             const u32 hs = (rows > 0 && conc < (u32)rows) ? 100u - 100u * conc / (u32)rows : 0u;
@@ -3749,6 +4106,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " ant="); pp = buf_str(pp, ant_chain_name(cur_chain));
                 pp = buf_str(pp, " fps="); pp = buf_u64(pp, (u64)g_live_fps);
                 pp = buf_str(pp, " dec_us="); pp = buf_u64(pp, p_dec_us / p_fields);
+                pp = buf_str(pp, " rtdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_rt_budget_drops, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " steps="); pp = buf_u64(pp, (u64)p_steps);
                 pp = buf_str(pp, " par="); pp = buf_u64(pp, (u64)g_par_calls); pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)g_par_disp);
                 pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)g_par_ok);
@@ -3772,6 +4130,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " m7lag_us="); pp = buf_u64(pp, (u64)(txd & 63u) * 250u);
                 pp = buf_str(pp, " pf="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_cp, __ATOMIC_RELAXED));
+                pp = buf_str(pp, " dsp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_dsp, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
                 *pp++ = '\n';
                 sys_write(1, pb, (size_t)(pp - pb));
@@ -3846,7 +4205,8 @@ static int dvr_open_clip(char path_out[128])
 {
     const char *roots[4];
     int n_roots = 0;
-    if (dir_exists("/mnt/media_rw/sdcard0/DCIM")) {
+    if (dir_exists("/mnt/media_rw/sdcard0")) {
+        sys_mkdir("/mnt/media_rw/sdcard0/DCIM", 0775);
         sys_mkdir("/mnt/media_rw/sdcard0/DCIM/AnalG3N", 0775);
         roots[n_roots++] = "/mnt/media_rw/sdcard0/DCIM/AnalG3N";
     }
@@ -3921,47 +4281,327 @@ static void dvr_flush_clip(int fd, u32 nframes, u32 movi_bytes, u64 start_us, in
     sys_lseek(fd, 0, SEEK_END);
 }
 
+/* ---- Hardware H.264 VENC DVR helpers (N3 /system/bin/e3t_venc_test -> 640x480@60fps MP4) ---- */
+#define DVR_HW_VENC_BIN  "/system/bin/e3t_venc_test"
+#define DVR_HW_FIFO_PATH ODJI_DIR "/dvr/hw_fifo.nv12"
+#define DVR_HW_H264_PATH ODJI_DIR "/dvr/hw_live.h264"
+#define DVR_HW_CFG_PATH  ODJI_DIR "/dvr/hw_venc.json"
+#define DVR_HW_LOG_PATH  ODJI_DIR "/dvr/hw_venc.log"
+
+static void dvr_ignore_sigpipe(void)
+{
+    /* struct kernel_sigaction on aarch64: { void *sa_handler; u64 sa_flags; void *sa_restorer; u64 sa_mask; } */
+    u64 sa[4] = { 1ULL /* SIG_IGN */, 0ULL, 0ULL, 0ULL };
+    sc6(SYS_rt_sigaction, (u64)SIGPIPE, (u64)sa, 0, 8u, 0, 0);
+}
+
+static int dvr_mp4_read_cb(void *ctx, dvr_u8 *buf, dvr_u32 len)
+{
+    s64 r = sys_read(*(int *)ctx, buf, len);
+    return (r > 0) ? (int)r : 0;
+}
+
+static int dvr_mp4_write_cb(void *ctx, const dvr_u8 *buf, dvr_u32 len)
+{
+    int fd = *(int *)ctx;
+    dvr_u32 off = 0u;
+    while (off < len) {
+        s64 r = sys_write(fd, buf + off, len - off);
+        if (r <= 0) return -1;
+        off += (dvr_u32)r;
+    }
+    return (int)len;
+}
+
+static int dvr_mp4_seek_cb(void *ctx, dvr_u32 off, int from_end)
+{
+    return (sys_lseek(*(int *)ctx, (s64)off, from_end ? SEEK_END : SEEK_SET) < 0) ? -1 : 0;
+}
+
+static int dvr_open_mp4_clip(char path_out[128])
+{
+    const char *roots[4];
+    int n_roots = 0;
+    if (dir_exists("/mnt/media_rw/sdcard0")) {
+        sys_mkdir("/mnt/media_rw/sdcard0/DCIM", 0775);
+        sys_mkdir("/mnt/media_rw/sdcard0/DCIM/AnalG3N", 0775);
+        roots[n_roots++] = "/mnt/media_rw/sdcard0/DCIM/AnalG3N";
+    }
+    if (dir_exists("/sdcard/DCIM")) {
+        sys_mkdir("/sdcard/DCIM/AnalG3N", 0775);
+        roots[n_roots++] = "/sdcard/DCIM/AnalG3N";
+    }
+    if (dir_exists("/mnt/media_rw/emulated/DCIM")) {
+        sys_mkdir("/mnt/media_rw/emulated/DCIM/AnalG3N", 0775);
+        roots[n_roots++] = "/mnt/media_rw/emulated/DCIM/AnalG3N";
+    }
+    sys_mkdir(ODJI_DIR "/dvr", 0775);
+    roots[n_roots++] = ODJI_DIR "/dvr";
+
+    for (int ri = 0; ri < n_roots; ri++) {
+        for (u32 num = 1u; num <= 9999u; num++) {
+            char *p = path_out;
+            p = buf_str(p, roots[ri]);
+            p = buf_str(p, "/AnalG3N_");
+            *p++ = (char)('0' + ((num / 1000u) % 10u));
+            *p++ = (char)('0' + ((num / 100u)  % 10u));
+            *p++ = (char)('0' + ((num / 10u)   % 10u));
+            *p++ = (char)('0' + (num % 10u));
+            p = buf_str(p, ".mp4");
+            *p = 0;
+            s64 fd = sys_open(path_out, O_WRONLY | O_CREAT | O_EXCL, 0664);
+            if (fd >= 0) return (int)fd;
+            if (fd == -2 || fd == -13 || fd == -30) break;
+        }
+    }
+    return -1;
+}
+
+/* Spawn /system/bin/e3t_venc_test -b feeding 640x480@60fps NV12 -> hardware H.264 8 Mbps.
+ * Returns FIFO write fd >= 0 and child pid in *out_pid, or -1 (caller falls back to MJPEG). */
+static int dvr_hw_start(s64 *out_pid)
+{
+    *out_pid = -1;
+    s64 chk = sys_open(DVR_HW_VENC_BIN, O_RDONLY, 0);
+    if (chk < 0) return -1;
+    sys_close((int)chk);
+
+    sys_mkdir(ODJI_DIR "/dvr", 0775);
+    sys_unlink(DVR_HW_FIFO_PATH);
+    sys_unlink(DVR_HW_H264_PATH);
+    if (sc6(SYS_mknodat, (u64)AT_FDCWD, (u64)DVR_HW_FIFO_PATH, (u64)(S_IFIFO | 0666), 0, 0, 0) < 0)
+        return -1;
+
+    static const char cfg_json[] =
+        "{\"venc\":{\"instance_active_num\":1,\"instances\":[{\"total_enc\":100000,"
+        "\"input_width\":640,\"input_height\":480,\"input_pix_fmt\":\"NV12\","
+        "\"frame_rate\":60,\"idr_interval\":60,\"bitrate\":8000000,\"codec_type\":\"h264\","
+        "\"enc_mode\":\"storage\",\"config_num\":1,\"hw_core_num\":1,\"sync\":0,"
+        "\"fps_ctrl\":0,\"preload_num\":0,"
+        "\"in_file\":\"" DVR_HW_FIFO_PATH "\",\"out_file\":\"" DVR_HW_H264_PATH "\"}]}}\n";
+    s64 cfd = sys_open(DVR_HW_CFG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0664);
+    if (cfd < 0) { sys_unlink(DVR_HW_FIFO_PATH); return -1; }
+    dvr_write_all((int)cfd, cfg_json, sizeof(cfg_json) - 1u);
+    sys_close((int)cfd);
+
+    s64 pid = sc6(SYS_clone, (u64)SIGCHLD, 0, 0, 0, 0, 0);
+    if (pid < 0) { sys_unlink(DVR_HW_FIFO_PATH); return -1; }
+    if (pid == 0) {
+        s64 lfd = sys_open(DVR_HW_LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0664);
+        if (lfd >= 0) {
+            sc6(SYS_dup3, (u64)lfd, 1u, 0, 0, 0, 0);
+            sc6(SYS_dup3, (u64)lfd, 2u, 0, 0, 0, 0);
+            if (lfd > 2) sys_close((int)lfd);
+        }
+        const char *argv[4] = { DVR_HW_VENC_BIN, "-b", DVR_HW_CFG_PATH, NULL };
+        const char *envp[2] = { "PATH=/system/bin:/vendor/bin", NULL };
+        sc6(SYS_execve, (u64)argv[0], (u64)argv, (u64)envp, 0, 0, 0);
+        sc6(SYS_exit_group, 127, 0, 0, 0, 0, 0);
+    }
+
+    /* Wait up to 1.5 s for e3t_venc_test to init /dev/venc and open the FIFO reader end */
+    int ffd = -1;
+    for (int i = 0; i < 150; i++) {
+        s64 r = sys_open(DVR_HW_FIFO_PATH, O_WRONLY | O_NONBLOCK, 0);
+        if (r >= 0) { ffd = (int)r; break; }
+        int st = 0;
+        if (sc6(SYS_wait4, (u64)pid, (u64)&st, (u64)WNOHANG, 0, 0, 0) > 0) {
+            pid = -1;
+            break;
+        }
+        sleep_ms(10);
+    }
+    if (ffd < 0) {
+        if (pid > 0) {
+            sc6(SYS_kill, (u64)pid, (u64)SIGKILL, 0, 0, 0, 0);
+            int st = 0;
+            sc6(SYS_wait4, (u64)pid, (u64)&st, 0, 0, 0, 0);
+        }
+        sys_unlink(DVR_HW_FIFO_PATH);
+        return -1;
+    }
+    *out_pid = pid;
+    return ffd;
+}
+
+/* Non-blocking write of one 460,800 B NV12 frame into the hardware VENC FIFO (200 ms timeout) */
+static int dvr_hw_write_frame(int ffd, const dvr_u8 *nv12, u32 len)
+{
+    u32 off = 0u;
+    int retries = 0;
+    while (off < len) {
+        s64 r = sys_write(ffd, nv12 + off, len - off);
+        if (r > 0) {
+            off += (u32)r;
+            retries = 0;
+        } else if (r == -11 /* EAGAIN */ || r == -4 /* EINTR */) {
+            if (++retries > 2000) return -1;
+            sleep_ms(1);
+        } else {
+            return -1; /* EPIPE / error */
+        }
+    }
+    return 0;
+}
+
+static u32 dvr_hw_stop_and_mux(int ffd, s64 pid, u32 nframes, u64 start_us, char mp4_path[128], u32 *out_fps)
+{
+    if (ffd >= 0) sys_close(ffd);
+    if (pid > 0) {
+        sleep_ms(220); /* let hardware VENC flush final 1-2 buffered frames to hw_live.h264 */
+        sc6(SYS_kill, (u64)pid, (u64)SIGTERM, 0, 0, 0, 0);
+        int st = 0, reaped = 0;
+        for (int i = 0; i < 60; i++) {
+            if (sc6(SYS_wait4, (u64)pid, (u64)&st, (u64)WNOHANG, 0, 0, 0) > 0) { reaped = 1; break; }
+            sleep_ms(10);
+        }
+        if (!reaped) {
+            sc6(SYS_kill, (u64)pid, (u64)SIGKILL, 0, 0, 0, 0);
+            sc6(SYS_wait4, (u64)pid, (u64)&st, 0, 0, 0, 0);
+        }
+    }
+    sys_unlink(DVR_HW_FIFO_PATH);
+
+    u64 dt_us = (now_us() > start_us) ? (now_us() - start_us) : 1000000ULL;
+    u32 fps = (nframes > 4u && dt_us > 250000ULL)
+                  ? (u32)(((u64)nframes * 1000000ULL + (dt_us >> 1)) / dt_us)
+                  : 60u;
+    if (fps < 15u) fps = 15u;
+    if (fps > 60u) fps = 60u;
+    if (out_fps) *out_fps = fps;
+
+    u32 muxed = 0u;
+    s64 ifd = sys_open(DVR_HW_H264_PATH, O_RDONLY, 0);
+    if (ifd >= 0) {
+        int ofd = dvr_open_mp4_clip(mp4_path);
+        if (ofd >= 0) {
+            int in_fd = (int)ifd, out_fd = ofd;
+            dvr_mp4_io_t i_in  = { dvr_mp4_read_cb, NULL, NULL, &in_fd };
+            dvr_mp4_io_t i_out = { NULL, dvr_mp4_write_cb, dvr_mp4_seek_cb, &out_fd };
+            muxed = dvr_mux_h264_to_mp4_vfr(&i_in, &i_out, 640u, 480u, fps,
+                                            g_dvr_dt_ms, nframes,
+                                            g_dvr_jpg, DVR_JPEG_CAP, g_dvr_idx, DVR_MAX_FRAMES);
+            sys_close(ofd);
+        }
+        sys_close((int)ifd);
+    }
+    if (muxed > 0u) sys_unlink(DVR_HW_H264_PATH);
+    return muxed;
+}
+
+static inline u32 dvr_avg2_argb(u32 a, u32 b)
+{
+    return 0xff000000u | ((((a & 0xfefefeu) >> 1) + ((b & 0xfefefeu) >> 1)) & 0xffffffu);
+}
+
+/* Background-thread smooth scale 640 x src_h -> 640 x 360 (fallback MJPEG path) */
+static void dvr_scale_to_canvas(const u32 *src, u32 src_h, int aspect_16_9, u32 *dst)
+{
+    if (aspect_16_9) {
+        for (u32 dy = 0u; dy < CANVAS_H; dy++) {
+            u32 sy = (dy * src_h) / CANVAS_H;
+            if (sy >= src_h) sy = src_h - 1u;
+            const u64 *s64 = (const u64 *)(src + sy * CANVAS_W);
+            u64 *d64 = (u64 *)(dst + dy * CANVAS_W);
+            for (u32 x = 0u; x < (CANVAS_W >> 1); x++) d64[x] = s64[x];
+        }
+        return;
+    }
+    /* 4:3 pillarbox: 80px black left/right, 480px centered with 2-tap anti-aliased 4->3 downsample */
+    for (u32 dy = 0u; dy < CANVAS_H; dy++) {
+        u32 sy = (dy * src_h) / CANVAS_H;
+        if (sy >= src_h) sy = src_h - 1u;
+        const u32 *srow = src + sy * CANVAS_W;
+        u32 *drow = dst + dy * CANVAS_W;
+        for (u32 x = 0u; x < 80u; x++) drow[x] = 0xff000000u;
+        u32 *dp = drow + 80u;
+        for (u32 g = 0u; g < 160u; g++) {
+            const u32 *sp = srow + g * 4u;
+            dp[0] = sp[0];
+            dp[1] = dvr_avg2_argb(sp[1], sp[2]);
+            dp[2] = sp[3];
+            dp += 3;
+        }
+        for (u32 x = 560u; x < CANVAS_W; x++) drow[x] = 0xff000000u;
+    }
+}
+
 static void dvr_worker_main(void)
 {
-    sc6(SYS_setpriority, 0, 0, (u64)(s64)4, 0, 0, 0); /* strict background priority: never stall USB3/demod */
+    dvr_ignore_sigpipe();
+    /* Run at nice 0 (demod/par threads run SCHED_FIFO so nice 0 never delays live FPV) */
+    sc6(SYS_setpriority, 0, 0, 0, 0, 0, 0);
     int dfd = -1;
+    int hw_mode = 0;
+    s64 hw_pid = -1;
     u32 nframes = 0u;
     u32 movi_bytes = 0u;
     u64 clip_start = 0ULL;
+    u64 prev_ts_us = 0ULL;
     char clip_path[128];
     clip_path[0] = 0;
 
     for (;;) {
         int want = __atomic_load_n(&g_dvr_want, __ATOMIC_ACQUIRE);
         if (want && dfd < 0) {
-            dfd = dvr_open_clip(clip_path);
+            hw_mode = 0;
+            hw_pid = -1;
+            dfd = dvr_hw_start(&hw_pid);
             if (dfd >= 0) {
+                hw_mode = 1;
                 nframes = 0u;
                 movi_bytes = 0u;
                 clip_start = now_us();
+                prev_ts_us = 0ULL;
                 g_dvr_start_us = clip_start;
                 g_dvr_frames = 0u;
                 __atomic_store_n(&g_dvr_rd, __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
                 __atomic_store_n(&g_dvr_recording, 1, __ATOMIC_RELEASE);
-                char m[180], *mp = m;
-                mp = buf_str(mp, "[dvr] recording started: ");
-                mp = buf_str(mp, clip_path); *mp++ = '\n';
-                sys_write(1, m, (size_t)(mp - m));
+                out_str("[dvr] HW H.264 640x480@60fps recording started\n");
             } else {
-                __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-                err_str("[dvr] failed to open recording clip\n");
+                out_str("[dvr] HW VENC unavailable, falling back to MJPEG\n");
+                dfd = dvr_open_clip(clip_path);
+                if (dfd >= 0) {
+                    nframes = 0u;
+                    movi_bytes = 0u;
+                    clip_start = now_us();
+                    g_dvr_start_us = clip_start;
+                    g_dvr_frames = 0u;
+                    __atomic_store_n(&g_dvr_rd, __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_dvr_recording, 1, __ATOMIC_RELEASE);
+                    char m[180], *mp = m;
+                    mp = buf_str(mp, "[dvr] MJPEG recording started: ");
+                    mp = buf_str(mp, clip_path); *mp++ = '\n';
+                    sys_write(1, m, (size_t)(mp - m));
+                } else {
+                    __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
+                    err_str("[dvr] failed to open recording clip\n");
+                }
             }
         } else if (!want && dfd >= 0) {
             __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-            dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
-            sys_close(dfd);
-            dfd = -1;
-            char m[180], *mp = m;
-            mp = buf_str(mp, "[dvr] recording saved: ");
-            mp = buf_str(mp, clip_path);
-            mp = buf_str(mp, " frames="); mp = buf_u64(mp, nframes); *mp++ = '\n';
-            sys_write(1, m, (size_t)(mp - m));
+            if (hw_mode) {
+                u32 fps = 60u;
+                clip_path[0] = 0;
+                u32 muxed = dvr_hw_stop_and_mux(dfd, hw_pid, nframes, clip_start, clip_path, &fps);
+                dfd = -1; hw_pid = -1; hw_mode = 0;
+                char m[220], *mp = m;
+                mp = buf_str(mp, "[dvr] HW H.264 MP4 saved: ");
+                mp = buf_str(mp, clip_path[0] ? clip_path : "(mux failed)");
+                mp = buf_str(mp, " frames="); mp = buf_u64(mp, muxed);
+                mp = buf_str(mp, " fps="); mp = buf_u64(mp, fps); *mp++ = '\n';
+                sys_write(1, m, (size_t)(mp - m));
+            } else {
+                dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
+                sys_close(dfd);
+                dfd = -1;
+                char m[180], *mp = m;
+                mp = buf_str(mp, "[dvr] recording saved: ");
+                mp = buf_str(mp, clip_path);
+                mp = buf_str(mp, " frames="); mp = buf_u64(mp, nframes); *mp++ = '\n';
+                sys_write(1, m, (size_t)(mp - m));
+            }
         }
 
         if (dfd < 0) {
@@ -3972,32 +4612,73 @@ static void dvr_worker_main(void)
         u32 rd = __atomic_load_n(&g_dvr_rd, __ATOMIC_RELAXED);
         u32 wr = __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE);
         if (rd == wr) {
-            sleep_ms(5);
+            struct timespec ts = { 0, 50000000LL }; /* 50 ms futex wait: instant wake on frame */
+            sc6(SYS_futex, (u64)&g_dvr_wr, (u64)FUTEX_WAIT_PRIVATE, (u64)wr, (u64)&ts, 0, 0);
             continue;
         }
 
-        dvr_u32 jsz = dvr_encode_jpeg_argb(g_dvr_ring[rd & 1u], CANVAS_W, CANVAS_H,
-                                           g_dvr_jpg, DVR_JPEG_CAP);
+        u32 slot = rd & (DVR_RING_SLOTS - 1u);
+        dvr_job_meta_t m = g_dvr_meta[slot];
+        if (hw_mode) {
+            dvr_argb_to_nv12_640x480(g_dvr_ring[slot], m.src_h, g_dvr_nv12);
+            __atomic_store_n(&g_dvr_rd, rd + 1u, __ATOMIC_RELEASE);
+            if (dvr_hw_write_frame(dfd, g_dvr_nv12, sizeof(g_dvr_nv12)) == 0) {
+                if (nframes < DVR_MAX_FRAMES) {
+                    if (nframes > 0u && prev_ts_us != 0ULL && m.ts_us > prev_ts_us) {
+                        u64 dt = (m.ts_us - prev_ts_us + 500ULL) / 1000ULL;
+                        if (dt < 8ULL) dt = 8ULL;
+                        if (dt > 500ULL) dt = 500ULL;
+                        g_dvr_dt_ms[nframes - 1u] = (dvr_u16)dt;
+                    }
+                    g_dvr_dt_ms[nframes] = (nframes > 0u) ? g_dvr_dt_ms[nframes - 1u] : 17u;
+                }
+                prev_ts_us = m.ts_us;
+                nframes++;
+                g_dvr_frames = nframes;
+                if (nframes >= DVR_MAX_FRAMES) {
+                    /* Auto-rotate at 10 min @ 60 fps */
+                    u32 fps = 60u;
+                    clip_path[0] = 0;
+                    dvr_hw_stop_and_mux(dfd, hw_pid, nframes, clip_start, clip_path, &fps);
+                    dfd = -1; hw_pid = -1; hw_mode = 0;
+                }
+            } else {
+                /* Hardware encoder pipe broke: finalize whatever frames were encoded and stop */
+                u32 fps = 60u;
+                clip_path[0] = 0;
+                dvr_hw_stop_and_mux(dfd, hw_pid, nframes, clip_start, clip_path, &fps);
+                dfd = -1; hw_pid = -1; hw_mode = 0;
+                __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
+                err_str("[dvr] HW VENC pipe closed unexpectedly\n");
+            }
+            continue;
+        }
+
+        dvr_scale_to_canvas(g_dvr_ring[slot], m.src_h, m.aspect_16_9, g_dvr_canvas);
         __atomic_store_n(&g_dvr_rd, rd + 1u, __ATOMIC_RELEASE);
+        if (m.show_banner || m.rec_pill) {
+            draw_osd_640(g_dvr_canvas, m.cvbs_ok, m.band_lbl, m.ch_num, m.freq_mhz, m.sig_db,
+                         m.ant_sel, m.show_banner, m.rec_pill, m.dvr_sec);
+        }
+
+        dvr_u32 jsz = dvr_encode_jpeg_argb(g_dvr_canvas, CANVAS_W, CANVAS_H,
+                                           g_dvr_jpg + 8u, DVR_JPEG_CAP);
         if (jsz > 0u) {
-            dvr_u8 chdr[8];
-            dvr_fourcc(chdr, '0','0','d','c');
-            dvr_le32(chdr + 4, jsz);
+            dvr_fourcc(g_dvr_jpg, '0','0','d','c');
+            dvr_le32(g_dvr_jpg + 4u, jsz);
             if (nframes < DVR_MAX_FRAMES) {
                 g_dvr_idx[nframes].offset = 4u + movi_bytes;
                 g_dvr_idx[nframes].size   = jsz;
             }
-            dvr_write_all(dfd, chdr, 8u);
-            dvr_write_all(dfd, g_dvr_jpg, jsz);
-            if (jsz & 1u) {
-                dvr_u8 z = 0u;
-                dvr_write_all(dfd, &z, 1u);
-            }
-            movi_bytes += 8u + ((jsz + 1u) & ~1u);
+            u32 pad_jsz = (jsz + 1u) & ~1u;
+            if (jsz & 1u) g_dvr_jpg[8u + jsz] = 0u;
+            dvr_write_all(dfd, g_dvr_jpg, 8u + pad_jsz); /* single contiguous write per frame */
+            movi_bytes += 8u + pad_jsz;
             nframes++;
             g_dvr_frames = nframes;
 
-            if ((nframes % 60u) == 0u) {
+            if ((nframes % 300u) == 0u) {
                 dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 0);
             }
             if (nframes >= DVR_MAX_FRAMES || movi_bytes >= (1u << 30)) {
@@ -4089,7 +4770,7 @@ int c_main(int argc, char **argv)
 
     /* Mode 3: Full continuous background daemon bridging menu.cmd + analog.cmd <-> Sparrow2 */
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-16, 0, 0, 0); /* top USB3 URB reaper priority -> zero Sparrow2 SHARERAM overruns! */
-    set_rt_fifo(3); /* above the demod: short bursts that keep URBs and the M7 TX ring flowing */
+    set_rt_fifo(3); /* short bursts only (<5% CPU): keeps URBs and M7 TX ring flowing above dji_glasses (2) */
     out_str("s2_sdr_daemon online (standalone Analog Source <-> stock DJI O4 Digital)\n");
     int cur_mode = 0;      /* 0=digital, 1=analog */
     u32 cur_freq = 5806u;
@@ -4110,6 +4791,8 @@ int c_main(int argc, char **argv)
     u32 dead_streak = 0u; /* stream failures since the last good epoch (radio alive but not streaming) */
     u32 dup_streak = 0u;
     u32 dup_fix_tries = 0u;
+    u32 dup_rerolls = 0u;     /* CP DUAL: radio resets spent re-rolling the DMA format (dup=1 -> 0) */
+    int dup_reroll_now = 0;
     u64 last_dup_fix_us = 0ULL;
     int p0_ok = (spawn_worker_thread(par_helper_0, g_par_stack[0] + sizeof(g_par_stack[0]), CLONE_THREAD_FLAGS) > 0);
     int p1_ok = (spawn_worker_thread(par_helper_1, g_par_stack[1] + sizeof(g_par_stack[1]), CLONE_THREAD_FLAGS) > 0);
@@ -4260,6 +4943,7 @@ int c_main(int argc, char **argv)
                                             if (tres[0] != nf) out_str("s2_sdr_daemon: tune did not lock after setup\n");
                                             dup_streak = 0u;
                                             dup_fix_tries = 0u;
+                                            dup_rerolls = 0u;
                                             dead_streak = 0u;
                                             g_dual_fallback = g_dual_crashed;
                                             if (g_rf_gain_mode != 0 && g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
@@ -4329,6 +5013,7 @@ int c_main(int argc, char **argv)
                             last_tuned_nf = 0u;
                             dup_streak = 0u;
                             dup_fix_tries = 0u;
+                            dup_rerolls = 0u;
                             dead_streak = 0u;
                             g_dual_fallback = g_dual_crashed;
                             pipe_drain();
@@ -4375,6 +5060,7 @@ int c_main(int argc, char **argv)
                                     last_tuned_nf = 0u;
                                     dup_streak = 0u;
                                     dup_fix_tries = 0u;
+                                    dup_rerolls = 0u;
                                     dead_streak = 0u;
                                     g_dual_fallback = g_dual_crashed;
                                     pipe_drain();
@@ -4402,6 +5088,7 @@ int c_main(int argc, char **argv)
                                     n3_ch0_gain_apply(fd);
                                     dup_streak = 0u;
                                     dup_fix_tries = 0u;
+                                    dup_rerolls = 0u;
                                     g_dual_fallback = g_dual_crashed;
                                     pipe_pending_reset = 1;
                                     g_ant_probe_idx = 0u;
@@ -4419,11 +5106,17 @@ int c_main(int argc, char **argv)
                             else if (starts_with(av, "ant3"))   cur_ant = 2u;
                             else if (starts_with(av, "rx0"))    cur_ant = 3u;
                             else if (starts_with(av, "rx1"))    cur_ant = 4u;
-                            else if (starts_with(av, "dual"))   cur_ant = 5u; /* clean 0x0c ANT2+ANT3 MRC */
+                            else if (starts_with(av, "dual")) {
+                                __atomic_store_n(&g_cp_want, 1u, __ATOMIC_RELEASE);
+                                cur_ant = 5u; /* clean 0x0c ANT2+ANT3 MRC on CP */
+                            }
                             else if (starts_with(av, "hybrid")) cur_ant = 6u; /* DUAL when weak, best single when strong */
                             else {
                                 s32 v = parse_dec(av);
-                                if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 0u : (u32)v;  /* menu "DUAL" (5) -> AUTO single on the N3 */
+                                if (v == 5) {   /* menu "DUAL": DUAL 2+3 needs the CP (the M7 cannot keep up), so it turns the CP on */
+                                    __atomic_store_n(&g_cp_want, 1u, __ATOMIC_RELEASE);
+                                    cur_ant = 5u;
+                                } else if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 0u : (u32)v;
                             }
                             /* The menu re-sends this on every apply: only an actual change may
                              * clear the DUAL fallback or re-arm the AUTO probe (a cold DMA restart). */
@@ -4604,6 +5297,45 @@ int c_main(int argc, char **argv)
                             q = buf_str(q, " active=");     q = buf_u64(q, (u64)cp_offload_active());
                             *q++ = '\n'; *q = 0;
                             out_str(cb);
+                        } else if (starts_with(line, "set-cpdup ")) {
+                            g_cp_dup_ok = (parse_dec(line + 10) != 0) ? 1u : 0u;
+                        } else if (starts_with(line, "set-dsp ")) {
+                            const char *dp = line + 8;
+                            int rc_d = 0;
+                            if (starts_with(dp, "reload")) {
+                                if (fd >= 0 && g_rf_hooked) rc_d = dsp_boot_load(fd, 1);
+                                pipe_pending_reset = 1;
+                            } else {
+                                u32 w = (parse_dec(dp) != 0) ? 1u : 0u;
+                                if (w && fd >= 0 && g_rf_hooked && !__atomic_load_n(&g_dsp_ready, __ATOMIC_ACQUIRE))
+                                    rc_d = dsp_boot_load(fd, 0);
+                                if (w != __atomic_load_n(&g_dsp_want, __ATOMIC_RELAXED)) {
+                                    __atomic_store_n(&g_dsp_want, w, __ATOMIC_RELEASE);
+                                    pipe_pending_reset = 1;
+                                }
+                            }
+                            char db[128], *q = db;
+                            q = buf_str(q, "[dsp] want=");   q = buf_u64(q, (u64)__atomic_load_n(&g_dsp_want, __ATOMIC_ACQUIRE));
+                            q = buf_str(q, " ready=");       q = buf_u64(q, (u64)__atomic_load_n(&g_dsp_ready, __ATOMIC_ACQUIRE));
+                            q = buf_str(q, " active=");      q = buf_u64(q, (u64)dsp_offload_active());
+                            q = buf_str(q, " rc=");          if (rc_d < 0) { *q++ = '-'; q = buf_u64(q, (u64)(-rc_d)); } else q = buf_u64(q, (u64)rc_d);
+                            *q++ = '\n'; *q = 0;
+                            out_str(db);
+                        } else if (starts_with(line, "dsp-stat")) {
+                            u32 ds[16] = {0};
+                            if (fd >= 0 && g_rf_hooked &&
+                                s2_cmd(fd, CMD_R32, DSP_CTRL_ADDR, 16u, 0, 0, &rsp, ds, sizeof(ds), 1000) == 0 && rsp.len >= 64u) {
+                                char db[256], *q = db;
+                                q = buf_str(q, "[dsp-stat] magic=0x"); q = buf_hex16(q, ds[0] >> 16); q = buf_hex16(q, ds[0]);
+                                q = buf_str(q, " bld=0x"); q = buf_hex16(q, ds[1] >> 16); q = buf_hex16(q, ds[1]);
+                                q = buf_str(q, " hb=");    q = buf_u64(q, (u64)ds[2]);
+                                q = buf_str(q, " req=");   q = buf_u64(q, (u64)ds[3]);
+                                q = buf_str(q, " done=");  q = buf_u64(q, (u64)ds[4]);
+                                q = buf_str(q, " jobs=");  q = buf_u64(q, (u64)ds[14]);
+                                q = buf_str(q, " stat=0x"); q = buf_hex16(q, ds[15] >> 16); q = buf_hex16(q, ds[15]);
+                                *q++ = '\n'; *q = 0;
+                                out_str(db);
+                            }
                         } else if (starts_with(line, "set-dcfit ")) {
                             g_dcfit = (parse_dec(line + 10) != 0) ? 1u : 0u;   /* next stream request */
                         } else if (starts_with(line, "set-ntsc-vflip ")) {
@@ -4816,13 +5548,15 @@ int c_main(int argc, char **argv)
                 asel = g_auto_ant_idx & 3u;
             }
             int cur_vmode = g_video_mode;
-            u32 cp_on = cp_offload_active();
-            const int w20 = wide20_active() && !cp_on;
+            u32 dsp_on = dsp_offload_active();
+            u32 cp_on  = dsp_on ? 0u : cp_offload_active();
+            u32 fast_on = dsp_on | cp_on;
+            const int w20 = wide20_active() && !fast_on;
             if (w20 && !g_bw20_pair_ok && now_us() - g_bw20_pair_try_us >= 500000ULL) {
                 g_bw20_pair_try_us = now_us();
                 (void)bw20_detect_pair(fd);
             }
-            const u32 fs15 = cp_on;   /* 15.36 MSPS output: CP offload (N3 20 MHz uses the 3:2 path, see want_fs) */
+            const u32 fs15 = fast_on; /* 15.36 MSPS output: CEVA-X DSP or CP offload */
             u32 probe_bytes = fs15 ? (g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B)
                                    : (g_locked_ntsc ? FM_FIELD_NTSC_10M_B : FM_FIELD_PAL_10M_B);
             u32 epoch_bytes = fs15 ? (g_locked_ntsc ? FM_EPOCH_NTSC_B : FM_EPOCH_PAL_B)
@@ -4832,21 +5566,27 @@ int c_main(int argc, char **argv)
                 probe_bytes = (g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B) >> 1;
                 epoch_bytes = g_locked_ntsc ? 524288u : 622592u; /* 4 fields, exact 8192 B multiple @ 7.68M */
                 fm_flags |= 2u;   /* 2:1 decimator (1-ant AA / 2-ant 360-MRC @ 7.68 MSPS) */
-                if (cp_on) fm_flags |= 64u;
+                if (cp_on || (dsp_on && __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE))) fm_flags |= 64u;
             } else {
-                /* CP offload: full 15.36 MSPS + [1,1]/2 IF + 360-MRC; AP fallback: 10.24M 3:2 */
-                fm_flags |= cp_on ? 64u : 32u;
+                /* CEVA-X DSP offload (flag 262144) or CP offload (flag 64): full 15.36 MSPS + 360-MRC; AP fallback: 10.24M 3:2 */
+                if (dsp_on) {
+                    fm_flags |= FM_FLAG_DSP_OFFLOAD;
+                    if (__atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE)) fm_flags |= 64u; /* seamless dup=1 fallback */
+                } else {
+                    fm_flags |= cp_on ? 64u : 32u;
+                }
                 if (w20) {
                     /* 1 antenna in the pair that ticks at bw=5 (the hook ignores the flag for 2 antennas) */
                     if (asel >= 4u) asel = 0u;
                     asel = g_bw20_base + (asel & 1u);   /* no FM_FLAG_WIDE20 on the N3: see want_fs */
                 }
             }
-            if (g_ring_lk && !cp_on && asel < 4u) fm_flags |= FM_FLAG_RING_LK;
+            if (g_ring_lk && !fast_on && asel < 4u) fm_flags |= FM_FLAG_RING_LK;
+            if (fast_on && (g_seize_on || g_seize_stub)) fm_flags |= FM_FLAG_SEIZE_LIVE;
             if (!is_probe && g_gapfill) fm_flags |= FM_FLAG_GAP_FILL;
-            /* CP: the AP-side circle fit runs on uncached SHARERAM and holds back 4096 samples per job: ~2x the
-             * M7 lag and half the CP overruns (2026-12-14, OpenN3Display defaults it off too) */
-            if (!is_probe && g_dcfit && !cp_on) fm_flags |= FM_FLAG_DC_FIT;
+            /* Circle-fit DC (s2_dcf.h, set-dcfit 0|1, default 1): essential on N3 because RXDFE steps
+             * hardware DC by +-250 counts every 0.5 ms; AP pipelines dcf_update with CP/CEVA-X DSP. */
+            if (!is_probe && g_dcfit) fm_flags |= FM_FLAG_DC_FIT;
             if (g_bigreq)               fm_flags |= FM_FLAG_BIGREQ;
             if (worker_ok && is_probe) {
                 /* Ultra-fast 4 ms 4-antenna simultaneous RF+FM-SNR diversity blitz probe!
@@ -4950,6 +5690,7 @@ int c_main(int argc, char **argv)
                 static u32 s_last_stream_asel  = 0xffffffffu;
                 static int s_last_stream_vmode = -1;
                 static u32 s_last_stream_cp    = 0xffffffffu;
+                static u32 s_last_stream_dsp   = 0xffffffffu;
                 /* Publish the parameters first: the epoch signal wakes the worker, which would
                  * otherwise decode one window with the old vmode / sample rate. */
                 __atomic_store_n(&g_bb_freq,  cur_freq,        __ATOMIC_RELAXED);
@@ -4958,12 +5699,14 @@ int c_main(int argc, char **argv)
                 __atomic_store_n(&g_bb_ant,   sel_ant,         __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_chain, asel,            __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_cp,    cp_on,           __ATOMIC_RELEASE);
+                __atomic_store_n(&g_bb_dsp,   dsp_on,          __ATOMIC_RELEASE);
                 __atomic_store_n(&g_bb_vmode, (u32)cur_vmode,  __ATOMIC_RELEASE);
                 if (pipe_pending_reset || asel != s_last_stream_asel || cur_vmode != s_last_stream_vmode ||
-                    cp_on != s_last_stream_cp) {
+                    cp_on != s_last_stream_cp || dsp_on != s_last_stream_dsp) {
                     s_last_stream_asel  = asel;
                     s_last_stream_vmode = cur_vmode;
                     s_last_stream_cp    = cp_on;
+                    s_last_stream_dsp   = dsp_on;
                     bb_signal_epoch(pipe_pending_reset);
                     pipe_pending_reset = 0;
                 }
@@ -4987,7 +5730,20 @@ int c_main(int argc, char **argv)
                     /* Live dup=1 self-heal: if DUAL 2+3 (0x0c) ever lands in 16 B/sample duplicated
                      * beats (dup=1), execute one clean bw=5->4 re-clock to restore 8 B/sample (dup=0, ovr=0)! */
                     u32 cur_dup = (__atomic_load_n(&g_bb_tx_diag, __ATOMIC_RELAXED) >> 9) & 1u;
-                    if (asel == 4u && cur_dup != 0u) {
+                    /* The CP has a dup=1 kernel (16 B/sample, clean pairs) and keeps 20 MHz: no re-clock to
+                     * bw=4 and no single-antenna fallback while it runs DUAL (set-cpdup 0 restores both). */
+                    if (asel == 4u && cur_dup != 0u && cp_on && !g_cp_dup_ok && dup_rerolls < 8u) {
+                        /* N3: the dual DMA format is drawn at each radio bring-up (dup=0 on ~1 in 2-6) and
+                         * the L1C takes a new bandwidth only at a tune, so the bw re-clock below cannot fix it.
+                         * Reset the radio (recovery sets it up again) until it comes up dup=0: DUAL on the CP
+                         * at dup=0 measured 60 fps, 0-1 slips/30 s; dup=1 overloads the CP (load > 100 %). */
+                        if (++dup_streak >= 2u) {
+                            dup_streak = 0u;
+                            dup_rerolls++;
+                            dup_reroll_now = 1;
+                            out_str("[sdr] CP DUAL dup=1 -> radio reset to re-draw the DMA format\n");
+                        }
+                    } else if (asel == 4u && cur_dup != 0u && !(cp_on && g_cp_dup_ok)) {
                         u64 t_now = now_us();
                         if (++dup_streak >= 2u && dup_fix_tries < 1u &&
                             (last_dup_fix_us == 0ULL || (t_now - last_dup_fix_us) >= 3000000ULL)) {
@@ -5040,7 +5796,8 @@ int c_main(int argc, char **argv)
                         static u32 s_agc_asel = 0xffu;
                         if (asel != s_agc_asel) { s_agc_asel = asel; g_ch0_hold = 3u; g_ch0_lo = 0u; }
                     }
-                    if (g_n3_0900) n3_ch0_agc(fd, asel == 4u ? (cur_pk_iq * 5u) / 12u : cur_pk_iq);
+                    /* AP-only DUAL reports ~2.4x peak (A+B); CP DUAL reports max(ma_a,ma_b) = 1.0x. */
+                    if (g_n3_0900) n3_ch0_agc(fd, (asel == 4u && !cp_on) ? (cur_pk_iq * 5u) / 12u : cur_pk_iq);
                     if (cur_ant == 6u && g_ch0_idx >= 0) {
                         if (g_hyb_dual && g_ch0_idx >= HYB_SINGLE_IDX) {
                             if (++g_hyb_n >= HYB_SINGLE_N) {
@@ -5084,6 +5841,21 @@ int c_main(int argc, char **argv)
                     frames  = g_pipe_frames;
                     cur_dbm = g_pipe_dbm;
                     hsync   = g_pipe_hsync;
+                    if (dup_reroll_now) {   /* as set-rxbw: drop the radio, the fd < 0 path sets it up again */
+                        dup_reroll_now = 0;
+                        g_cv_inited = 0;
+                        if (g_seize_on) {
+                            seize_reload(&fd);
+                        } else {
+                            if (__atomic_load_n(&g_bb_active, __ATOMIC_RELAXED)) bb_pause_worker();
+                            close_sparrow2_bulk10(fd);
+                            fd = -1;
+                            run_rf_switch("revert");
+                            g_rf_hooked = 0;
+                        }
+                        recov_fast_tries = 2u;   /* the hook is gone: straight to the full setup */
+                        last_recov_us = 0ULL;
+                    }
                 } else {
                     {
                         char eb[192], *ep = eb;

@@ -1,0 +1,26 @@
+{
+  "name": "analog-n3-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Browser WebADB flasher for N3 Analog on DJI Goggles N3 (e3t_zv300)",
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "sync-payload": "node scripts/sync-payload.mjs"
+  },
+  "dependencies": {
+    "@yume-chan/adb": "^2.6.4",
+    "@yume-chan/adb-credential-web": "^2.1.0",
+    "@yume-chan/adb-daemon-webusb": "^2.3.2",
+    "@yume-chan/stream-extra": "^2.6.1"
+  },
+  "devDependencies": {
+    "@types/w3c-web-usb": "^1.0.14",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}
