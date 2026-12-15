@@ -152,6 +152,29 @@ static int click_med_width(const cvbs_t *d)
     } while (0)
 
 #if defined(__aarch64__)
+/* Phase-impulse click repair at fs > 12 MSPS (ported from tinkerglass FM-CLICKS.md):
+ * Near FM threshold, a single corrupted I/Q phase sample creates an opposite-sign doublet (a, b)
+ * in the discriminator output. Single-sample despike breaks one half and leaves a large residual
+ * spike (+21x more snow at 12 dB CNR), whereas moving that phase sample midway between its
+ * neighbours (e_i = 0.5*(b - a) when a*b < 0 and |a|,|b| >= 24; out_i = a + e_i - e_{i-1}) cancels
+ * the pair cleanly before range clipping. Runs AFTER unwrap_in so wrapped highlights stay positive. */
+static int impulses_15m(float *x, int n)
+{
+    float e0 = 0.0f;
+    int nimp = 0;
+    for (int i = 0; i < n; i++) {
+        const float a = x[i], b = (i + 1 < n) ? x[i + 1] : 0.0f;
+        float e = 0.0f;
+        if ((a > 24.0f && b < -24.0f) || (a < -24.0f && b > 24.0f)) {
+            e = 0.5f * (b - a);
+            nimp++;
+        }
+        x[i] = a + e - e0;
+        e0 = e;
+    }
+    return nimp;
+}
+
 /* Input bytes -> sign-corrected levels, wrapped whites restored (see cvbs_unwrap_update): a sample far below the
  * sync tip is read as + 256 only when its run touches bright picture at either end, so a
  * real highlight past +127 is kept white while a noise excursion in a dark or mid area (a deep fade) stays a lone
@@ -192,25 +215,31 @@ static int load_px_f16(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *
 {
     _Float16 *x = (_Float16 *)sc->hraw, *x2 = (_Float16 *)sc->hraw2;
     const _Float16 hlo = (_Float16)lo, hhi = (_Float16)hi, hsg = (_Float16)sg, hspk = (_Float16)spk, hag = (_Float16)agree;
+    const int hi_fs = (d->cfg.fs > 12000000u);
+    int nclk = 0;
     {
         float *f = sc->raw;                                  /* sign + context unwrap in float, then half */
         unwrap_in(d, b1, n1, b2, nin, sg, f);
+        if (hi_fs) nclk = impulses_15m(f, nin);
         for (int i = 0; i < nin; i++) { _Float16 t = (_Float16)f[i]; x[i] = t < hlo ? hlo : (t > hhi ? hhi : t); }
     }
     (void)hsg;
-    x2[0] = x[0];
-    x2[nin - 1] = x[nin - 1];
-    int nclk = 0;
-    const _Float16 h05 = (_Float16)0.5f, z = (_Float16)0;
-    for (int i = 1; i < nin - 1; i++) {
-        _Float16 m = h05 * (x[i - 1] + x[i + 1]), e = x[i] - m, g = x[i - 1] - x[i + 1];
-        int click = (int)((e < z ? -e : e) > hspk) & (int)((g < z ? -g : g) < hag);
-        x2[i] = click ? m : x[i];
-        nclk += click;
+    const _Float16 *src = x;
+    if (!hi_fs) {
+        x2[0] = x[0];
+        x2[nin - 1] = x[nin - 1];
+        const _Float16 h05 = (_Float16)0.5f, z = (_Float16)0;
+        for (int i = 1; i < nin - 1; i++) {
+            _Float16 m = h05 * (x[i - 1] + x[i + 1]), e = x[i] - m, g = x[i - 1] - x[i + 1];
+            int click = (int)((e < z ? -e : e) > hspk) & (int)((g < z ? -g : g) < hag);
+            x2[i] = click ? m : x[i];
+            nclk += click;
+        }
+        src = x2;
     }
-    const _Float16 *src = x2;
-    if (mk && nin > 10) {                /* median of x, plus x2's chroma band: luma loses the clicks, colour stays */
+    if (mk && nin > 10) {                /* median of x, plus src's chroma band: luma loses the clicks, colour stays */
         _Float16 *mm = (_Float16 *)sc->hraw3;
+        if (hi_fs) for (int i = 0; i < nin; i++) x2[i] = x[i];
         MEDIAN_LINE(_Float16, x, x2, mm, nin, mk);
         _Float16 cb[7];
         for (int k = 0; k < 7; k++) cb[k] = (_Float16)d->cbp[k];
@@ -289,16 +318,22 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
 #endif
     {
         float *x = sc->raw, *x2 = sc->raw2;
-        unwrap_in(d, b1, n1, b2, nin, sg, x);
-        for (int i = 0; i < nin; i++) x[i] = clampf(x[i], lo, hi);
-        x2[0] = x[0];
-        x2[nin - 1] = x[nin - 1];
+        const int hi_fs = (d->cfg.fs > 12000000u);
         int nclk = 0;
-        for (int i = 1; i < nin - 1; i++) {
-            float m = 0.5f * (x[i - 1] + x[i + 1]);
-            int click = (int)(m_fabsf(x[i] - m) > spk) & (int)(m_fabsf(x[i - 1] - x[i + 1]) < agree);
-            x2[i] = click ? m : x[i];
-            nclk += click;
+        unwrap_in(d, b1, n1, b2, nin, sg, x);
+        if (hi_fs) nclk = impulses_15m(x, nin);
+        for (int i = 0; i < nin; i++) x[i] = clampf(x[i], lo, hi);
+        if (!hi_fs) {
+            x2[0] = x[0];
+            x2[nin - 1] = x[nin - 1];
+            for (int i = 1; i < nin - 1; i++) {
+                float m = 0.5f * (x[i - 1] + x[i + 1]);
+                int click = (int)(m_fabsf(x[i] - m) > spk) & (int)(m_fabsf(x[i - 1] - x[i + 1]) < agree);
+                x2[i] = click ? m : x[i];
+                nclk += click;
+            }
+        } else {
+            for (int i = 0; i < nin; i++) x2[i] = x[i];
         }
         a->nclk = nclk;
         if (mk && nin > 10) {            /* as in load_px_f16: median luma, unfiltered chroma band */

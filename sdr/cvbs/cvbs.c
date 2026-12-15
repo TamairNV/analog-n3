@@ -29,6 +29,7 @@ void cvbs_reset(cvbs_t *d)
     d->have_grid = d->locked = 0;
     d->strip = d->weak = d->vs_done = d->adv_pending = d->pushed = 0;
     d->vs_prev_ok = 0;
+    d->v_period = d->v_matches = d->v_miss = 0;
     d->yh_ok[0] = d->yh_ok[1] = 0;
     d->eh_n = d->eh_w = 0;
     d->need = 0;
@@ -253,22 +254,54 @@ static int acquire(cvbs_t *d, const cvbs_view_t *v)
     drop_lines(d);
     for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = 0;
     d->vs_done = 1;                  /* acquisition just measured this field's V-sync */
+    d->v_period = d->v_matches = d->v_miss = 0;
     d->adv_pending = d->pushed = 0;
     d->st.reacq++;
     cvbs_unwrap_update(d, 1);
     return 1;
 }
 
-/* V-sync of the field being built (its VBI precedes strip 0); corrects origin / parity, learns field steps */
+/* V-sync of the field being built (its VBI precedes strip 0); corrects origin / parity, learns field steps.
+ * Once two consecutive field intervals agree (v_matches >= 2), narrow the gate to +-1.5 lines (radius 3 half-lines)
+ * and ignore half-line parity glitches so VBI noise bursts cannot roll the picture (OpenN3Display flywheel).
+ * If V-sync is missed 12 fields in a row (camera reset / source swap), drop cadence lock to re-acquire cleanly. */
 static void vsync_check(cvbs_t *d, const cvbs_view_t *v)
 {
     const int jexp = 2 * d->std->vs_line - d->par, bn = d->std->broad_n;
     int64_t nl;
     int np;
-    if (!cvbs_vsync(d, v, d->lam0, jexp - 8, jexp + bn + 8, jexp, &nl, &np)) { d->vs_prev_ok = 0; return; }
+    const int locked = d->v_matches >= 2;
+    const int radius = locked ? 3 : 8;
+    if (!cvbs_vsync(d, v, d->lam0, jexp - radius - 1, jexp + bn + radius, jexp, &nl, &np)) {
+        d->vs_prev_ok = 0;
+        if (locked) {
+            if (++d->v_miss >= 12) { d->v_matches = 0; d->v_miss = 0; }
+        } else {
+            d->v_matches = 0;
+        }
+        return;
+    }
+    d->v_miss = 0;
+    if (locked) {
+        if (np != d->par) return;    /* reject half-line parity flips when cadence is locked */
+        if (nl != d->lam0) d->st.vsync_fix++;
+        d->lam0 = nl;
+        return;
+    }
+    if (d->vs_prev_ok && (nl - d->lam0 > 2 || d->lam0 - nl > 2)) {
+        d->vs_prev_ok = d->v_matches = 0;
+        return;
+    }
     if (nl != d->lam0 || np != d->par) d->st.vsync_fix++;
     if (d->vs_prev_ok) {
         int stp = (int)(nl - d->vs_prev_lam0), fl = d->std->field_lines;
+        int half = 2 * stp + d->vs_prev_par - np;
+        if (half >= 2 * fl - 2 && half <= 2 * fl + 4) {
+            d->v_matches = (half == d->v_period) ? (d->v_matches < 2 ? d->v_matches + 1 : 2) : 1;
+            d->v_period = half;
+        } else {
+            d->v_matches = 0;
+        }
         if (stp >= fl - 1 && stp <= fl + 2) {
             d->step[d->vs_prev_par] = stp;
             d->il_score = np != d->vs_prev_par ? (d->il_score + 2 > 8 ? 8 : d->il_score + 2)
@@ -291,7 +324,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         if (v->wr < d->need) return;
         if (!acquire(d, v)) {
             o->err = d->st.std ? CVBS_E_NOVSYNC : CVBS_E_NOSIG;
-            d->need = v->wr + (uint64_t)(0.016 * d->cfg.fs);   /* no signal: a try costs ~4 ms on the A55 */
+            d->need = v->wr + (uint64_t)(0.016 * d->cfg.fs);   /* no signal: a try costs ~4-7 ms on the A55 */
             return;
         }
     }
@@ -306,6 +339,8 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
             field_advance(d);
             d->st.late++;
         }
+        /* Do not mark a VBI missing while strip 0 samples are still in flight. */
+        if (v->wr < strip_need(d, 0)) return;
         if (!d->vs_done) {
             PROF_T(tv);
             vsync_check(d, v);

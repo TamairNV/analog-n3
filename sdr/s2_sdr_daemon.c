@@ -3217,12 +3217,14 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const str
     }
     /* Fallback for non-2048 B USB framing (e.g. N3): 16 KiB (1.07 ms) live streaming reads */
     static u8 s_fb_chunk[16384u] __attribute__((aligned(64)));
+    u32 zlp_n = 0u;
     while (got < total) {
         u32 rem = total - got;
         u32 chunk = rem > sizeof(s_fb_chunk) ? (u32)sizeof(s_fb_chunk) : rem;
         s64 n = bulk_xfer(fd, EP_IN, s_fb_chunk, chunk, timeout_ms);
         if (n < 0) { STREAM_FAIL(16u, n); g_stream_err_got = got; return -1; }
-        if (n == 0) continue;
+        if (n == 0) { if (++zlp_n > 16u) { STREAM_FAIL(16u, 0); g_stream_err_got = got; return -1; } continue; }
+        zlp_n = 0u;
         bb_ring_push(s_fb_chunk, (u32)n);
         got += (u32)n;
     }
@@ -3287,8 +3289,9 @@ static void spec_discard(int fd)
 
 static void par_helper_loop(int id)
 {
-    sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0);
-    set_rt_fifo(2);
+    /* High-priority CFS (nice -15), NOT SCHED_FIFO: DJI's N3 kernel RTMON / rt_throttle sends
+     * SIG 37 (fatal) to any RT thread hitting 950 ms/s per-CPU quota (observed on unlocked snow). */
+    sc6(SYS_setpriority, 0, 0, (u64)(s64)-15, 0, 0, 0);
     u32 seen = 0u;
     for (;;) {
         u32 g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
@@ -3539,8 +3542,9 @@ static void demod_worker_main(void)
     u64 p_q_us = 0ULL;   /* stream ahead of the decoder when it starts the closing step */
     u64 step_need = 0ULL;
 
-    sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0); /* high demod priority below USB3 reaper (-16) */
-    set_rt_fifo(2);
+    /* High-priority CFS (nice -15), NOT SCHED_FIFO: keeps <8 ms decode across all 4 cores
+     * without ever triggering DJI's RTMON / rt_throttle SIG 37 watchdog during sustained snow. */
+    sc6(SYS_setpriority, 0, 0, (u64)(s64)-15, 0, 0, 0);
 
     for (;;) {
         if (__atomic_load_n(&g_bb_pause_req, __ATOMIC_ACQUIRE) ||
@@ -3602,6 +3606,7 @@ static void demod_worker_main(void)
             epoch_us = now_us();
             demod_ensure_config(cur_vmode, do_reset, cur_ant);
             cvbs_reset(g_cv);
+            conc_seen = 0u;
         } else {
             demod_ensure_config(cur_vmode, 0, cur_ant);
         }
@@ -3637,6 +3642,7 @@ static void demod_worker_main(void)
                     out_str(d2);
                 }
                 cvbs_reset(g_cv);
+                conc_seen = 0u;
                 field_rows = 0;
                 g_stage_open = 0;
                 continue;
@@ -3697,7 +3703,7 @@ static void demod_worker_main(void)
         if (o.field_done) {
             int rows = 0;
             cvbs_field(g_cv, &rows, NULL);
-            const u32 conc = st->rows_concealed - conc_seen;
+            const u32 conc = (st->rows_concealed >= conc_seen) ? (st->rows_concealed - conc_seen) : 0u;
             conc_seen = st->rows_concealed;
             p_conc += conc;
             const u32 hs = (rows > 0 && conc < (u32)rows) ? 100u - 100u * conc / (u32)rows : 0u;
@@ -4100,7 +4106,7 @@ int c_main(int argc, char **argv)
 
     /* Mode 3: Full continuous background daemon bridging menu.cmd + analog.cmd <-> Sparrow2 */
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-16, 0, 0, 0); /* top USB3 URB reaper priority -> zero Sparrow2 SHARERAM overruns! */
-    set_rt_fifo(3); /* above the demod: short bursts that keep URBs and the M7 TX ring flowing */
+    set_rt_fifo(3); /* short bursts only (<5% CPU): keeps URBs and M7 TX ring flowing above dji_glasses (2) */
     out_str("s2_sdr_daemon online (standalone Analog Source <-> stock DJI O4 Digital)\n");
     int cur_mode = 0;      /* 0=digital, 1=analog */
     u32 cur_freq = 5806u;

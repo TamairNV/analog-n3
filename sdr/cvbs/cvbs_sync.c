@@ -72,10 +72,10 @@ void cvbs_grid_fit(cvbs_t *d)
         if (n < 3) return;
         double den = n * sxx - sx * sx;
         if (n >= 24 && xmin < -60.0 && den > 1e-6 * (double)n * n * 3600.0) {
-            /* the period moves < 1 % (crystals): clamp the slope BEFORE the offset is taken through the centroid,
-             * else a near-degenerate fit (huge c1) threw the offset seconds away ("[desync] decoder wanted samples
-             * 665629 ms ahead", ~1 per 40 min on a steady bench link and 2 in a 36 s flight, 2026-12-15) */
-            const double cmax = d->L_nom * 0.01;
+            /* crystal oscillators stay well within +-500 ppm (real N3 measured -56 ppm; tinkerglass
+             * SYNC.md showed even 1500 ppm drift sheared weak pictures dark). Clamp slope before the
+             * offset is taken through the centroid so a near-degenerate fit cannot throw the offset. */
+            const double cmax = d->L_nom * 0.0005;
             c1 = (n * sxy - sx * sy) / den;
             if (c1 > cmax) c1 = cmax;
             if (c1 < -cmax) c1 = -cmax;
@@ -90,8 +90,8 @@ void cvbs_grid_fit(cvbs_t *d)
     }
     double a = cvbs_gt(d, ln) + c0, b = d->gb + c1;
     if (!(m_fabs(c0) < 0.25 * d->L_nom)) { d->st.grid_rej++; return; }   /* a real line never moves 1/4 line per strip (NaN too) */
-    if (b < d->L_nom * 0.99) b = d->L_nom * 0.99;
-    if (b > d->L_nom * 1.01) b = d->L_nom * 1.01;
+    if (b < d->L_nom * 0.9995) b = d->L_nom * 0.9995;
+    if (b > d->L_nom * 1.0005) b = d->L_nom * 1.0005;
     d->gl = ln;
     d->ga = a;
     d->gb = b;
@@ -166,7 +166,7 @@ int cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win,
         }
         prev = cur;
     }
-    if (best < 0.0) return 0;
+    if (best < 0.0 || bestd > win) return 0;
 
     float tmp[160];
     int a = (int)(best + 1.0 * spu), b = (int)(best + 3.8 * spu), k = 0;

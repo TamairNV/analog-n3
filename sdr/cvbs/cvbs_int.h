@@ -71,6 +71,7 @@ struct cvbs {
     int     locked;                  /* edges agree with the grid */
     int64_t lam0;                    /* line index of field line 0 of the field being built */
     int     par, il_score, vs_prev_ok, vs_prev_par;
+    int     v_period, v_matches, v_miss;             /* V-sync cadence flywheel (locked at v_matches >= 2) */
     int64_t vs_prev_lam0;
     int     step[2];                 /* learned field step after a par 0 / par 1 field */
     int     strip, weak, vs_done, adv_pending;

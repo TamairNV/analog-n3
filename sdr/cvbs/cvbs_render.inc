@@ -59,11 +59,11 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
     const float rre = color ? rc->rre * a->cth - rc->rim * a->sth : 0.0f, rim = color ? rc->rre * a->sth + rc->rim * a->cth : 0.0f;
     const float gu = color ? rc->gu : 0.0f, gv = color ? rc->gv : 0.0f;
     /* TNR (luma): blend with the last field of the same parity (itself filtered: a first-order recursive filter)
-     * where the picture has not changed. The change is averaged over 3 px, so FM noise (~4 codes rms) passes as
-     * still and real motion does not. Still: 50/50 (noise x0.58 at steady state); fades to the live value between
-     * 8 and 16 codes of change. yh keeps the result in codes. */
+     * where the picture has not changed. The change is averaged over 5 px [1 2 2 2 1]/8 (as tinkerglass calm()),
+     * so FM noise passes as still while real motion / edges stay live. Still: 50/50 (noise x0.58 at steady state);
+     * fades to the live value between 8 and 16 codes of change. yh keeps the result in codes. */
     const CF k = (CF)(255.0f / spanf), ik = (CF)(spanf / 255.0f);
-    CF dprev = c0;                                          /* TNR change at x0 - 1 (before yh[x0 - 1] was updated) */
+    CF dprev = c0, dprev2 = c0;                             /* TNR change at x0 - 1, x0 - 2 (before yh updated) */
 
     for (int x0 = 0; x0 < CVBS_W; x0 += CH) {
         const float *sf = a->px + PXO + x0, *uu0 = u + x0, *ww0 = w + x0;   /* index i = x - x0 */
@@ -128,17 +128,20 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
         if (yh) {
             uint8_t *yc = yh + x0;
             if (tnr) {
-                CF ddb[CH + 2], *dd = ddb + 1;              /* dd[-1 .. CH] */
+                CF ddb[CH + 4], *dd = ddb + 2;              /* dd[-2 .. CH+1] */
+                dd[-2] = dprev2;
                 dd[-1] = dprev;
                 for (int i = 0; i < CH; i++) dd[i] = (Y[i] - bl) * k - (CF)yc[i];
-                dd[CH] = x0 + CH < CVBS_W ? (Y[CH] - bl) * k - (CF)yc[CH] : c0;
-                dprev = dd[CH - 1];
-                const int i0 = x0 == 0 ? 1 : 0, i1 = x0 + CH == CVBS_W ? CH - 1 : CH;   /* the 2 edge pixels stay live */
-                const CF c13 = (CF)(1.0f / 3.0f), c16t = (CF)16, ci16 = (CF)(1.0f / 16.0f);
-                for (int i = i0; i < i1; i++) {
-                    CF s3 = dd[i - 1] + dd[i] + dd[i + 1];
-                    s3 = CABS(s3) * c13;
-                    CF wt = (c16t - s3) * ci16;               /* 8 -> 0.5 .. 16 -> 0 */
+                dd[CH]     = x0 + CH     < CVBS_W ? (Y[CH]     - bl) * k - (CF)yc[CH]     : dd[CH - 1];
+                dd[CH + 1] = x0 + CH + 1 < CVBS_W ? (Y[CH + 1] - bl) * k - (CF)yc[CH + 1] : dd[CH];
+                dprev2 = dd[CH - 2];
+                dprev  = dd[CH - 1];
+                if (x0 == 0) { dd[-2] = dd[-1] = dd[0]; }
+                const CF c2w = (CF)2, c18 = (CF)(1.0f / 8.0f), c16t = (CF)16, ci16 = (CF)(1.0f / 16.0f);
+                for (int i = 0; i < CH; i++) {
+                    CF s5 = c2w * (dd[i - 1] + dd[i] + dd[i + 1]) + dd[i - 2] + dd[i + 2];
+                    s5 = CABS(s5) * c18;
+                    CF wt = (c16t - s5) * ci16;               /* 8 -> 0.5 .. 16 -> 0 */
                     wt = CCLAMP(wt, c0, chalf);
                     Y[i] -= wt * dd[i] * ik;
                 }
