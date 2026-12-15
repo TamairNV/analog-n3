@@ -128,6 +128,27 @@ static int click_med_width(const cvbs_t *d)
     } while (0)
 
 #if defined(__aarch64__)
+/* Input bytes -> sign-corrected levels, wrapped whites restored (see cvbs_unwrap_update): a sample far below the
+ * sync tip is read as + 256 only when its run touches bright picture at either end, so a
+ * real highlight past +127 is kept white while a noise excursion in a dark or mid area (a deep fade) stays a lone
+ * low spike for the click filter. */
+static void unwrap_in(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b2, int nin, float sg, float *x)
+{
+    for (int i = 0; i < n1; i++) x[i] = sg * (float)b1[i];
+    for (int i = n1; i < nin; i++) x[i] = sg * (float)b2[i - n1];
+    const float ut = d->uw_thr;
+    if (ut < -500.0f) return;
+    const float bt = d->blank + 0.7f * (float)d->std->span_ratio * d->sync_h;
+    for (int i = 0; i < nin;) {                     /* runs below ut: unwrap if bright picture touches either end */
+        if (x[i] >= ut) { i++; continue; }
+        int e = i;
+        while (e < nin && x[e] < ut) e++;
+        if ((i > 0 && x[i - 1] > bt) || (e < nin && x[e] > bt))
+            for (int k = i; k < e; k++) x[k] += 256.0f;
+        i = e;
+    }
+}
+
 /* cvbs_line_load's input stage in half precision (cfg.fp16): clamp, FM click removal (or a median of mk samples)
  * and the 8-tap interpolation, 8 output pixels per pass (one 8-lane multiply each, then a pairwise-add tree).
  * Returns the click count (always the lone-click test, so the click rate does not depend on the filter). */
@@ -137,8 +158,12 @@ static int load_px_f16(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *
 {
     _Float16 *x = (_Float16 *)sc->hraw, *x2 = (_Float16 *)sc->hraw2;
     const _Float16 hlo = (_Float16)lo, hhi = (_Float16)hi, hsg = (_Float16)sg, hspk = (_Float16)spk, hag = (_Float16)agree;
-    for (int i = 0; i < n1; i++) { _Float16 t = hsg * (_Float16)b1[i]; x[i] = t < hlo ? hlo : (t > hhi ? hhi : t); }
-    for (int i = n1; i < nin; i++) { _Float16 t = hsg * (_Float16)b2[i - n1]; x[i] = t < hlo ? hlo : (t > hhi ? hhi : t); }
+    {
+        float *f = sc->raw;                                  /* sign + context unwrap in float, then half */
+        unwrap_in(d, b1, n1, b2, nin, sg, f);
+        for (int i = 0; i < nin; i++) { _Float16 t = (_Float16)f[i]; x[i] = t < hlo ? hlo : (t > hhi ? hhi : t); }
+    }
+    (void)hsg;
     x2[0] = x[0];
     x2[nin - 1] = x[nin - 1];
     int nclk = 0;
@@ -219,8 +244,8 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
 #endif
     {
         float *x = sc->raw, *x2 = sc->raw2;
-        for (int i = 0; i < n1; i++) x[i] = clampf(sg * (float)b1[i], lo, hi);
-        for (int i = n1; i < nin; i++) x[i] = clampf(sg * (float)b2[i - n1], lo, hi);
+        unwrap_in(d, b1, n1, b2, nin, sg, x);
+        for (int i = 0; i < nin; i++) x[i] = clampf(x[i], lo, hi);
         x2[0] = x[0];
         x2[nin - 1] = x[nin - 1];
         int nclk = 0;

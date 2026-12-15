@@ -75,6 +75,7 @@ struct cvbs {
 
     /* levels (codes, polarity applied) */
     float   tip, blank, sync_h;
+    float   uw_thr;                  /* picture samples below this (sign-corrected) may be wrapped whites (cvbs_unwrap_update) */
     float   sh_long;  int sh_long_n;   /* long-term sync height from clean strips (anchor, G3 sync_h_long) */
 
     /* chroma */
@@ -121,11 +122,14 @@ struct cvbs {
     cvbs_stats_t st;
 };
 
+/* raw level (sign-corrected) for sync timing, levels and V-sync: there an unwrapped noise excursion would look like
+ * a white spike next to the edge, or break a broad pulse in a fade (test_cvbs fade). Picture: unwrap_in (cvbs_line.c). */
 static inline float cvbs_vget(const cvbs_t *d, const cvbs_view_t *v, uint64_t s)
 {
     int x = (int8_t)v->buf[s & v->mask];
     return (float)(d->cfg.invert ? -x : x);
 }
+void cvbs_unwrap_update(cvbs_t *d, int on);
 
 /* cvbs_sync.c */
 int    cvbs_in_hole(const cvbs_view_t *v, double s, double e);

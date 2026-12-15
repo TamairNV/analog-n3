@@ -33,6 +33,7 @@ void cvbs_reset(cvbs_t *d)
     d->eh_n = d->eh_w = 0;
     d->need = 0;
     d->nz_n = 0;
+    cvbs_unwrap_update(d, 0);
     drop_lines(d);
     for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = d->held[y] = 0;
 }
@@ -246,6 +247,7 @@ static int acquire(cvbs_t *d, const cvbs_view_t *v)
             m_copy(d->eh_lam, d->eh_lam_s, sizeof d->eh_lam); m_copy(d->eh_t, d->eh_t_s, sizeof d->eh_t);
             d->tip = tip; d->blank = blank; d->sync_h = sync_h;
         }
+        cvbs_unwrap_update(d, had);
         return 0;
     }
     drop_lines(d);
@@ -253,6 +255,7 @@ static int acquire(cvbs_t *d, const cvbs_view_t *v)
     d->vs_done = 1;                  /* acquisition just measured this field's V-sync */
     d->adv_pending = d->pushed = 0;
     d->st.reacq++;
+    cvbs_unwrap_update(d, 1);
     return 1;
 }
 
@@ -383,6 +386,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
             const float sh = d->sync_h < lo ? lo : d->sync_h > hi ? hi : d->sync_h;
             if (sh != d->sync_h) { d->tip = d->blank - sh; d->sync_h = sh; }
         }
+        cvbs_unwrap_update(d, 1);
     }
     o->err = CVBS_OK;
     if (tried >= 8) {
@@ -420,6 +424,28 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     d->st.strips++;
     d->strip = k + 1;
     if (d->strip == CVBS_STRIPS) close_field(d, o), o->rows_from = r0;
+}
+
+/* The FM stream is int8 = +-pi per sample, and the VTX's sync tip sits ~45 codes above -128 while 100 IRE white is
+ * only ~37 below +127 (N3 bench 2026-12-15: tip -83, blank -34, white +90). A bright camera (ceiling lights, white
+ * floor) goes past +127 and wraps to the bottom: those areas broke into zigzag garbage (flight DVR). Nothing real
+ * lies far below the sync tip, so while locked, picture samples there that touch bright picture are read as wrapped
+ * whites (+256, unwrap_in in cvbs_line.c): ~155 IRE of headroom (test_cvbs bright: garbage 80 % -> 0..4 %).
+ * Unlocked, and for sync / V-sync, the raw values are used. */
+#ifndef UW_K
+#define UW_K 0.25f     /* unwrap below tip - UW_K x sync height (at least UW_MIN codes); test_cvbs bright: 0.45 left 15-22 % garbage at 125-155 IRE, 0.25 none */
+#endif
+#ifndef UW_MIN
+#define UW_MIN 10.0f
+#endif
+void cvbs_unwrap_update(cvbs_t *d, int on)
+{
+    float thr = -1000.0f;
+    if (on && d->sync_h > 4.0f) {
+        const float m = UW_K * d->sync_h > UW_MIN ? UW_K * d->sync_h : UW_MIN;
+        thr = d->tip - m;
+    }
+    d->uw_thr = thr;
 }
 
 void cvbs_set_nzhide(cvbs_t *d, int on) { d->cfg.no_nzhide = on ? 0 : 1; }

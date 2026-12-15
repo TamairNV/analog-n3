@@ -21,6 +21,7 @@ typedef struct {
     int    picture;                /* 0 bars/gradient/step, 1 moving bar */
     double long_hole_at_ms, long_hole_ms;   /* one long gap (radio or USB outage), 0 = none */
     double fade_every_ms, fade_ms, fade_cnr;   /* short deep fades (multipath in flight), 0 = none */
+    double sync_codes, blank_codes;            /* 0 = 22 / -29; N3 radio: 50 / -34 (white near +127: wraps) */
 } gen_t;
 
 static const float BARS[8][3] = { {.75f,.75f,.75f}, {.75f,.75f,0}, {0,.75f,.75f}, {0,.75f,0},
@@ -36,6 +37,7 @@ static void picture(const gen_t *g, int fr, int x, int f, float *y, float *u, fl
     int rows2 = 2 * g->S->active_rows;
     *u = *v = 0.0f;
     if (g->picture == 1) { *y = (x / 40 == f % 14 + 1) ? 0.9f : 0.1f; return; }   /* bar sweeping right, 40 px/field */
+    if (g->picture == 3) { *y = 1.6f * (float)x / 640.0f; return; }             /* ramp 0 .. 160 IRE (over-bright camera) */
     if (g->picture == 2 && fr >= rows2 / 3 && x >= 320) {   /* OSD-like glyphs: white strokes, black outline, grey */
         const int cx = x % 12, cr = fr % 18;
         const int stroke = ((cx == 4 || cx == 5 || cx == 8 || cx == 9) && cr >= 3 && cr <= 14) ||
@@ -134,7 +136,8 @@ typedef struct { int fields, il, par_ok, par_seen; double conc;  int ahead; } ru
 static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *), void *ctx)
 {
     static int8_t sig[16 << 20];
-    const double blank = -29.0, sync = 22.0, gain = sync * g->S->span_ratio;
+    const double blank = g->blank_codes != 0 ? g->blank_codes : -29.0, sync = g->sync_codes > 0 ? g->sync_codes : 22.0,
+                 gain = sync * g->S->span_ratio;
     double sig_n = g->cnr_db > 0 ? pow(10.0, -g->cnr_db / 20.0) / sqrt(2.0) : 0.0, phase = 0, pi_ = 1, pq_ = 0;
     unsigned seed = 12345;
     for (long k = 0; k < n; k++) {
@@ -155,7 +158,8 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
             pi_ = i; pq_ = q;
         }
         long c = lround(code);
-        sig[k] = (int8_t)(c < -127 ? -127 : (c > 127 ? 127 : c));
+        if (g->sync_codes > 0) sig[k] = (int8_t)(uint8_t)(c & 255);   /* FM phase: wraps like the radio */
+        else sig[k] = (int8_t)(c < -127 ? -127 : (c > 127 ? 127 : c));
     }
     cvbs_t *d = calloc(1, cvbs_sizeof());
     cvbs_cfg_t cfg = { (uint32_t)g->fs, CVBS_AUTO, CVBS_MODE_COLOR, CVBS_DEINT_BOB, 0, 1, 0 };
@@ -212,6 +216,21 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
 /* ---------------------------------------------------------------- checks on each field */
 
 typedef struct { const gen_t *g; int checked; double bar_err, grad_err, step_x; int nstep; double cgain, chue; int nc; double js, jss; int jn, jtorn; double gs, gss; int gn; double osd_c; int osd_n; double tex_c; int tex_n; } chk_t;
+
+typedef struct { long n, dark; double sum_hi; long nhi; } bright_ctx_t;
+static void bright_cb(const cvbs_t *d, int idx, void *ctx)
+{
+    bright_ctx_t *b = (bright_ctx_t *)ctx;
+    if (idx < 6) return;
+    int rows, par;
+    const uint32_t *fb = cvbs_field(d, &rows, &par);
+    for (int y = 10; y < rows - 10; y++)
+        for (int x = 500; x < 620; x++) {          /* ramp 125 .. 155 IRE */
+            uint32_t p = fb[y * 640 + x];
+            int Y = (int)(0.299 * (p >> 16 & 255) + 0.587 * (p >> 8 & 255) + 0.114 * (p & 255));
+            b->n++; b->dark += Y < 180; b->sum_hi += Y; b->nhi++;
+        }
+}
 
 typedef struct { uint8_t (*ref)[640 * 300]; int mode; double snow, err; long n; } fade_ctx_t;
 static void fade_cb(const cvbs_t *d, int idx, void *ctx)
@@ -403,6 +422,20 @@ int main(int argc, char **argv)
                    cn[i], r.fields, 100 * r.conc, sd, gsd * 640.0 / (52.6e-6 * g.fs), c.gn);
         }
         return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "bright")) {          /* white past +127 on the N3's FM scale */
+        const double cn[] = { 0, 30, 22 };
+        int bad = 0;
+        for (int i = 0; i < 3; i++) {
+            gen_t g = { &CVBS_STD_NTSC_M, 10.24e6, cn[i], 0.6, 0, 3 };
+            g.sync_codes = 50; g.blank_codes = -34;
+            static bright_ctx_t bc; bc.n = bc.dark = 0; bc.sum_hi = 0; bc.nhi = 0;
+            run_t r = run(&g, (long)(0.4 * 10.24e6), bright_cb, &bc);
+            printf("CNR %4.1f fields %2d: >100 IRE area: dark garbage %.3f%%, mean Y %.1f\n", cn[i], r.fields,
+                   bc.n ? 100.0 * bc.dark / bc.n : 0, bc.nhi ? bc.sum_hi / bc.nhi : 0);
+            bad += bc.n && bc.dark * 100 > bc.n;
+        }
+        return bad != 0;
     }
     if (argc > 1 && !strcmp(argv[1], "dropout")) {         /* long fades to nothing: re-lock attempts on noise */
         int bad = 0;
