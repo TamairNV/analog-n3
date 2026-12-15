@@ -1634,6 +1634,7 @@ static u32          g_agc_low_streak = 0u;
 static int g_seize_on = 0;   /* N3 seize fix word is live on the radio (see seize_apply) */
 static int g_seize_stub = 0; /* N3 zero-seize stub is live (s2_rf_switch.sh, n3_zero_seize): nothing to patch, retunes stay instant */
 static volatile int g_n3_0900 = 0; /* seize word seen (stock or patched): N3 0900 L1C2, no AUTO gain steps */
+static volatile u32 g_cp_dup_ok = 1u;   /* set-cpdup 0|1: CP DUAL accepts dup=1 beats */
 static inline u32 cp_offload_active(void)
 {
     if (!__atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE)) return 0u;
@@ -4604,6 +4605,8 @@ int c_main(int argc, char **argv)
                             q = buf_str(q, " active=");     q = buf_u64(q, (u64)cp_offload_active());
                             *q++ = '\n'; *q = 0;
                             out_str(cb);
+                        } else if (starts_with(line, "set-cpdup ")) {
+                            g_cp_dup_ok = (parse_dec(line + 10) != 0) ? 1u : 0u;
                         } else if (starts_with(line, "set-dcfit ")) {
                             g_dcfit = (parse_dec(line + 10) != 0) ? 1u : 0u;   /* next stream request */
                         } else if (starts_with(line, "set-ntsc-vflip ")) {
@@ -4987,7 +4990,9 @@ int c_main(int argc, char **argv)
                     /* Live dup=1 self-heal: if DUAL 2+3 (0x0c) ever lands in 16 B/sample duplicated
                      * beats (dup=1), execute one clean bw=5->4 re-clock to restore 8 B/sample (dup=0, ovr=0)! */
                     u32 cur_dup = (__atomic_load_n(&g_bb_tx_diag, __ATOMIC_RELAXED) >> 9) & 1u;
-                    if (asel == 4u && cur_dup != 0u) {
+                    /* The CP has a dup=1 kernel (16 B/sample, clean pairs) and keeps 20 MHz: no re-clock to
+                     * bw=4 and no single-antenna fallback while it runs DUAL (set-cpdup 0 restores both). */
+                    if (asel == 4u && cur_dup != 0u && !(cp_on && g_cp_dup_ok)) {
                         u64 t_now = now_us();
                         if (++dup_streak >= 2u && dup_fix_tries < 1u &&
                             (last_dup_fix_us == 0ULL || (t_now - last_dup_fix_us) >= 3000000ULL)) {

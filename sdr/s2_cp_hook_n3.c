@@ -306,46 +306,36 @@ static __attribute__((noinline)) void cp_reset_state(void)
     g_st.prev_zb = 0x00000001u;
 }
 
+/* DC (I/Q offset) of this job, rounded to whole LSB. The N3 radio re-programs its DC compensation about every 1 ms and the offset can be as large
+ * as the wanted signal at -95 dBm (ring dump 2026-12-15: circle radius 14 around (-5, 9)), so the
+ * estimate must follow within a job: a 128-sample mean over the job (~80 us of a fast-rotating FM
+ * phasor), blended 1:1 with the previous job. The old 16-sample mean with a 1/32 average (~2.6 ms)
+ * sat near 0 and the weak-signal picture collapsed (sync tips at a third of their depth, slips). */
 static __attribute__((noinline)) uint32_t cp_update_dc(
     const uint32_t *src, uint32_t word_stride, uint32_t n_samps,
     int32_t *io_dci, int32_t *io_dcq, uint32_t *io_ma, int cold_seed)
 {
-    uint32_t cnt = cold_seed ? 128u : 16u;
-    if (cnt > n_samps) cnt = n_samps;
-    uint32_t step = cnt ? ((n_samps / cnt) * word_stride) : 0u;
-    if (step == 0u) step = word_stride;
+    uint32_t cnt = (n_samps < 128u) ? n_samps : 128u;
+    if (cnt == 0u) cnt = 1u;
+    const uint32_t step = (n_samps / cnt) * word_stride;
     int32_t si = 0, sq = 0;
-    int32_t dci = *io_dci >> 10, dcq = *io_dcq >> 10;
+    const int32_t dci = *io_dci >> 10, dcq = *io_dcq >> 10;
     uint32_t es = 0u;
     for (uint32_t k = 0u; k < cnt; k++) {
-        uint32_t w = src[k * step];
-        int32_t vi = (int16_t)(w & 0xffffu), vq = (int16_t)(w >> 16);
+        const uint32_t w = src[k * step];
+        const int32_t vi = (int16_t)(w & 0xffffu), vq = (int16_t)(w >> 16);
         si += vi; sq += vq;
         int32_t di = vi - dci; if (di < 0) di = -di;
         int32_t dq = vq - dcq; if (dq < 0) dq = -dq;
         es += (uint32_t)(di + dq);
     }
-    if (cnt > 0u) {
-        int32_t mi = si / (int32_t)cnt, mq = sq / (int32_t)cnt;
-        if (cold_seed) {
-            *io_dci = mi << 10; *io_dcq = mq << 10;
-            dci = mi; dcq = mq;
-            es = 0u;
-            for (uint32_t k = 0u; k < cnt; k++) {
-                uint32_t w = src[k * step];
-                int32_t di = (int16_t)(w & 0xffffu) - dci; if (di < 0) di = -di;
-                int32_t dq = (int16_t)(w >> 16)     - dcq; if (dq < 0) dq = -dq;
-                es += (uint32_t)(di + dq);
-            }
-        } else {
-            *io_dci += ((mi << 10) - *io_dci) >> 5;
-            *io_dcq += ((mq << 10) - *io_dcq) >> 5;
-            dci = *io_dci >> 10; dcq = *io_dcq >> 10;
-        }
-        uint32_t ma = es / (cnt << 1);
-        *io_ma = (cold_seed || *io_ma == 0u) ? ma : ((*io_ma * 7u + ma) >> 3);
-    }
-    return ((uint32_t)(uint16_t)(int16_t)dci) | ((uint32_t)(uint16_t)(int16_t)dcq << 16);
+    const int32_t mi = (si << 10) / (int32_t)cnt, mq = (sq << 10) / (int32_t)cnt;
+    if (cold_seed) { *io_dci = mi; *io_dcq = mq; }
+    else { *io_dci = (*io_dci + mi) >> 1; *io_dcq = (*io_dcq + mq) >> 1; }
+    const uint32_t ma = es / (cnt << 1);
+    *io_ma = (cold_seed || *io_ma == 0u) ? ma : ((*io_ma * 7u + ma) >> 3);
+    const int32_t hi = (*io_dci + 512) >> 10, hq = (*io_dcq + 512) >> 10;   /* rounded */
+    return ((uint32_t)(uint16_t)(int16_t)hi) | ((uint32_t)(uint16_t)(int16_t)hq << 16);
 }
 
 /* ============================================================================
@@ -421,16 +411,13 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         /* ==== MODE 0/1: 1-ANT & 2-ANT 360-DEG COHERENT MRC (dup=0, 8B/s) @ 15.36 MSPS (outw in r4!) ==== */
         "20:\n\t"
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* a0=r3,b0=r4, a1=r5,b1=r6, a2=r7,b2=r8, a3=r9,b3=r10 */
+        "pld     [r0, #224]\n\t"              /* line fill 8 lines ahead: SHARERAM misses were ~1/3 of the time */
         "ldr     r2,  [sp, #28]\n\t"
-        "shsub16 r3, r3, r2\n\t" "shsub16 r5, r5, r2\n\t" "shsub16 r7, r7, r2\n\t" "shsub16 r9, r9, r2\n\t"
-        /* In-place backwards [1,1]/2 Complex IF Pre-Filter on A (-3.01 dB pre-detect RF noise!) */
-        "ldr     r14, [sp, #36]\n\t" "str r9, [sp, #36]\n\t"
-        "shadd16 r9, r9, r7\n\t" "shadd16 r7, r7, r5\n\t" "shadd16 r5, r5, r3\n\t" "shadd16 r3, r3, r14\n\t"
+        "ssub16 r3, r3, r2\n\t" "ssub16 r5, r5, r2\n\t" "ssub16 r7, r7, r2\n\t" "ssub16 r9, r9, r2\n\t"
         "ldr     r2,  [sp, #32]\n\t"
-        "shsub16 r4, r4, r2\n\t" "shsub16 r6, r6, r2\n\t" "shsub16 r8, r8, r2\n\t" "shsub16 r10, r10, r2\n\t"
-        /* In-place backwards [1,1]/2 Complex IF Pre-Filter on B (0 for 1-ant!) */
-        "ldr     r14, [sp, #40]\n\t" "str r10, [sp, #40]\n\t"
-        "shadd16 r10, r10, r8\n\t" "shadd16 r8, r8, r6\n\t" "shadd16 r6, r6, r4\n\t" "shadd16 r4, r4, r14\n\t"
+        "ssub16 r4, r4, r2\n\t" "ssub16 r6, r6, r2\n\t" "ssub16 r8, r8, r2\n\t" "ssub16 r10, r10, r2\n\t"
+        /* no IF pre-filter and no halving: the CP was at 95-102 % of real time at 15.36 MSPS on the N3
+         * (2026-12-15) and the [1,1]/2 filter only blunted the sync tips (I/Q replays) */
         /* s0 */
         "ldr     r14, [sp, #12]\n\t"
         "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
@@ -467,12 +454,8 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         /* ==== MODE 2: 2-ANT 360-DEG COHERENT MRC (dup=1, 16B/s!) @ 15.36 MSPS (2 samps/STRH!) ==== */
         "30:\n\t"
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* a0=r3,b0=r6, a1=r7,b1=r10 */
-        "ldr     r2,  [sp, #28]\n\t" "shsub16 r3, r3, r2\n\t" "shsub16 r7, r7, r2\n\t"
-        "ldr     r14, [sp, #36]\n\t" "str r7, [sp, #36]\n\t"
-        "shadd16 r7, r7, r3\n\t" "shadd16 r3, r3, r14\n\t"
-        "ldr     r2,  [sp, #32]\n\t" "shsub16 r6, r6, r2\n\t" "shsub16 r10, r10, r2\n\t"
-        "ldr     r14, [sp, #40]\n\t" "str r10, [sp, #40]\n\t"
-        "shadd16 r10, r10, r6\n\t" "shadd16 r6, r6, r14\n\t"
+        "ldr     r2,  [sp, #28]\n\t" "ssub16 r3, r3, r2\n\t" "ssub16 r7, r7, r2\n\t"
+        "ldr     r2,  [sp, #32]\n\t" "ssub16 r6, r6, r2\n\t" "ssub16 r10, r10, r2\n\t"
         "ldr     r14, [sp, #12]\n\t"
         "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
         "ldr     r14, [sp, #24]\n\t"
@@ -494,9 +477,9 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "40:\n\t"
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t"
         "ldr     r2,  [sp, #28]\n\t"
-        "shsub16 r3, r3, r2\n\t" "shsub16 r5, r5, r2\n\t" "shsub16 r7, r7, r2\n\t" "shsub16 r9, r9, r2\n\t"
+        "ssub16 r3, r3, r2\n\t" "ssub16 r5, r5, r2\n\t" "ssub16 r7, r7, r2\n\t" "ssub16 r9, r9, r2\n\t"
         "ldr     r2,  [sp, #32]\n\t"
-        "shsub16 r4, r4, r2\n\t" "shsub16 r6, r6, r2\n\t" "shsub16 r8, r8, r2\n\t" "shsub16 r10, r10, r2\n\t"
+        "ssub16 r4, r4, r2\n\t" "ssub16 r6, r6, r2\n\t" "ssub16 r8, r8, r2\n\t" "ssub16 r10, r10, r2\n\t"
         "ldr     r14, [sp, #12]\n\t"
         "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
         "smlad   r2,  r5,  r3, r2\n\t" "smlsdx r12, r3, r5, r12\n\t"
@@ -519,8 +502,8 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         /* ==== MODE 5: 7.68 MSPS B/W 2-ant 360-MRC dup=1 (16B/s, 1B/STRB!) ==== */
         "50:\n\t"
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t"
-        "ldr     r2,  [sp, #28]\n\t" "shsub16 r3, r3, r2\n\t" "shsub16 r7, r7, r2\n\t"
-        "ldr     r2,  [sp, #32]\n\t" "shsub16 r6, r6, r2\n\t" "shsub16 r10, r10, r2\n\t"
+        "ldr     r2,  [sp, #28]\n\t" "ssub16 r3, r3, r2\n\t" "ssub16 r7, r7, r2\n\t"
+        "ldr     r2,  [sp, #32]\n\t" "ssub16 r6, r6, r2\n\t" "ssub16 r10, r10, r2\n\t"
         "ldr     r14, [sp, #12]\n\t"
         "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
         "smlad   r2,  r7,  r3, r2\n\t" "smlsdx r12, r3, r7, r12\n\t"
@@ -571,7 +554,7 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
         g_st.seeded = 0;   /* the mean tracker is stale: set-dcfit 0 must cold-seed it */
         uint32_t ma_m = (g_st.ma_a >= g_st.ma_b) ? g_st.ma_a : g_st.ma_b;
         if (ma_m > 2048u) ma_m = 2048u;
-        g_st.click_thr = (do_click && ma_m >= 24u) ? ((ma_m * ma_m) >> 5) : 0u;
+        g_st.click_thr = (do_click && ma_m >= 24u) ? ((ma_m * ma_m) >> 3) : 0u;
         const uint32_t mode = (!dual_mrc ? 0u : (dup2 ? 2u : 1u)) + (bw_decim2 ? 3u : 0u);
         uint8_t *d = (uint8_t *)dst;
         uint32_t done = 0u;
@@ -602,7 +585,7 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
 
     uint32_t ma_max = (g_st.ma_a >= g_st.ma_b) ? g_st.ma_a : g_st.ma_b;
     uint32_t ma_c   = (ma_max > 2048u) ? 2048u : ma_max;
-    g_st.click_thr  = (do_click && ma_c >= 24u) ? ((ma_c * ma_c) >> 5) : 0u;
+    g_st.click_thr  = (do_click && ma_c >= 24u) ? ((ma_c * ma_c) >> 3) : 0u;
 
     uint32_t mode = (!dual_mrc ? 0u : (dup2 ? 2u : 1u)) + (bw_decim2 ? 3u : 0u);
     cp_demod_asm(src, dst, n_samps >> 2, &g_st, g_lut64, mode);
