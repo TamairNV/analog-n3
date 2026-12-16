@@ -30,14 +30,10 @@ docs (MIT project; natartos-derived files are AGPL — no code is copied here).
 - The row action only writes `/data/local/tmp/odji/menu.cmd`; the host daemon
   `mods/host/menu_actions.py` performs the action.
 
-## Command cycle
+## Commands
 
-Each press of the ODJI row advances a cycle and appends one line to
-`/data/local/tmp/odji/menu.cmd`:
-
-```
-analog -> open -> capture -> status -> close -> analog -> ...
-```
+Each press of the ODJI row appends `open` to `/data/local/tmp/odji/menu.cmd` (on N3 the row always opens
+the menu; Mode switching lives inside it). The host daemon understands:
 
 | Command | Action (host daemon) |
 |---|---|
@@ -46,8 +42,7 @@ analog -> open -> capture -> status -> close -> analog -> ...
 | `capture` | take a screenshot (`capture-on`) |
 | `status` | print overlay health + frame count |
 
-`menu_actions.py` also accepts `analog-off` and `analog-toggle` if you want a
-dedicated command instead of the cycle.
+`menu_actions.py` also accepts `analog-off` and `analog-toggle`.
 - Recovery: remove the flag and restart the UI, or `setprop
   dji.glasses_service 0/1` for the stock init service.
 

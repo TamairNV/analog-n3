@@ -86,13 +86,9 @@ int main(void)
     assert(ds.vmt[DS_AT] != 0);
 
     int ci = 0;
-    assert(strcmp(odji_menu_test_next_cmd(&ci), "analog") == 0);
     assert(strcmp(odji_menu_test_next_cmd(&ci), "open") == 0);
-    assert(strcmp(odji_menu_test_next_cmd(&ci), "capture") == 0);
-    assert(strcmp(odji_menu_test_next_cmd(&ci), "status") == 0);
-    assert(strcmp(odji_menu_test_next_cmd(&ci), "close") == 0);
-    assert(strcmp(odji_menu_test_next_cmd(&ci), "analog") == 0);
+    assert(strcmp(odji_menu_test_next_cmd(&ci), "open") == 0);   /* N3: the row only opens the menu */
 
-    printf("test_menu_inject: OK (item + command cycle)\n");
+    printf("test_menu_inject: OK (item + command)\n");
     return 0;
 }
