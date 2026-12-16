@@ -2978,6 +2978,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                         }
                         const uint32_t db = dual_mrc ? dcf_update(s + 1u, 2u, len, &dcf_b, &fm_dc_q10[2],
                                                                   &fm_dc_q10[3], &fm_ma_ab[1], NULL) : 0u;
+                        if (cut && dual_mrc) dcf_note_cut(&dcf_b);   /* lane B starts with the pulse too */
                         if (!dsp_demod_chunk(s, (uint32_t *)((uint8_t *)out_ptr32 + off), len,
                                              dual_mrc, 0, fm_dc_q10, fm_ma_ab, 0, 1, da, db, &dsp_ma)) {
                             dma_frozen = 1;
@@ -3019,6 +3020,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                     if (cut) len = cut;
                     const uint32_t db = dual_mrc ? dcf_update(s + b_off, ws, len, &dcf_b, &fm_dc_q10[2],
                                                               &fm_dc_q10[3], &fm_ma_ab[1], NULL) : 0u;
+                    if (cut && dual_mrc) dcf_note_cut(&dcf_b);       /* lane B starts with the pulse too */
                     stg[ns][0] = len;
                     stg[ns][1] = da;
                     stg[ns][2] = db;

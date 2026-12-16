@@ -99,9 +99,40 @@ int main(void)
             false_cuts += (c2 != 0u);
         }
     }
-    int ok = mean_err < 8.0 && big < 5.0 && ma > 300u && ma < 340u && !false_cuts;   /* |z|=500 -> (|I|+|Q|)/2 = 318 */
+    /* Blanking pulses (N3 ring dumps 2026-12-16): constant DC, |z| = 260, and at every 1 ms the receiver output
+     * sits ~900 LSB off for 32 samples (14 samples at a half subframe), then returns to the old circle. Not a
+     * step (the old tracker took it for one whenever a few more probes missed the radius gate): the DC applied to every sample must stay at the truth. Segments of 512 and of 384 samples, so the
+     * pulses also land on segment ends. */
+    int pulse_big = 0, pulse_n = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const uint32_t seg_len = pass ? 384u : 512u;
+        dcf_t s3; int32_t d_i = 0, d_q = 0; uint32_t m3 = 0u;
+        dcf_reset(&s3);
+        for (int k = 0; k < N; k++) {
+            double f = 0.4e6 + sin(k * 0.02) * 3.0e6 + ((k / 976) % 5 - 2) * 0.4e6;
+            ph += 2.0 * M_PI * f / FS;
+            int p1 = (k % STEP_N) >= 2439 && (k % STEP_N) < 2439 + 32;
+            int p2 = (k % STEP_N) >= 7000 && (k % STEP_N) < 7000 + 14 && ((k / STEP_N) & 1);
+            double a = 260.0 * (1.0 + 0.10 * sin(k * 0.011));   /* channel-filter ripple: some probes miss the gate */
+            int i = (int)lrint(a * cos(ph)) + 20 + (p1 ? 900 : 0) + (p2 ? -450 : 0) + rand() % 7 - 3;
+            int q = (int)lrint(a * sin(ph)) - 10 + (p1 ? -100 : 0) + (p2 ? 650 : 0) + rand() % 7 - 3;
+            ring[2 * k] = (uint32_t)(uint16_t)(int16_t)i | ((uint32_t)(uint16_t)(int16_t)q << 16);
+        }
+        for (int off = 0; off < N; ) {
+            uint32_t len = (N - off > (int)seg_len) ? seg_len : (uint32_t)(N - off);
+            uint32_t cut = 0u;
+            uint32_t dc = dcf_update(ring + 2 * off, 2u, len, &s3, &d_i, &d_q, &m3, &cut);
+            if (cut) len = cut;
+            int e = abs((int16_t)(dc & 0xffffu) - 20) + abs((int16_t)(dc >> 16) + 10);
+            if (off >= 2 * STEP_N) { pulse_n += (int)len; if (e > 20) pulse_big += (int)len; }
+            off += (int)len;
+        }
+    }
+    int ok = mean_err < 8.0 && big < 5.0 && ma > 300u && ma < 340u && !false_cuts && pulse_big == 0;   /* |z|=500 -> (|I|+|Q|)/2 = 318 */
     printf("DCF circle fit: mean |err|=%.2f LSB (CP mean tracker: %.1f), >20 LSB on %.2f%% of samples, "
-           "cuts=%d (max %d samples off a step), mean_abs=%u, false cuts at n%%8==4: %d: %s\n",
-           mean_err, (double)b_sum / b_n, big, n_cut, cut_err_max, ma, false_cuts, ok ? "PASS" : "FAIL");
+           "cuts=%d (max %d samples off a step), mean_abs=%u, false cuts at n%%8==4: %d, "
+           "samples with a wrong DC after blanking pulses: %d of %d: %s\n",
+           mean_err, (double)b_sum / b_n, big, n_cut, cut_err_max, ma, false_cuts, pulse_big, pulse_n,
+           ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

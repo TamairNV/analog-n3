@@ -137,6 +137,16 @@ static uint32_t dcf_off(uint32_t w, int32_t cx, int32_t cy, uint32_t r2)
     return (e > (r2 >> DCF_OFF_SH) + DCF_OFF_ADD) ? 1u : 0u;
 }
 
+/* 1 = the sample is far outside the circle around (cx, cy): |dI| + |dQ| above lim (see far_lim in dcf_update) */
+static uint32_t dcf_far(uint32_t w, int32_t cx, int32_t cy, uint32_t lim)
+{
+    int32_t di = (int16_t)(w & 0xffffu) - cx;
+    int32_t dq = (int16_t)(w >> 16) - cy;
+    if (di < 0) di = -di;
+    if (dq < 0) dq = -dq;
+    return ((uint32_t)(di + dq) > lim) ? 1u : 0u;
+}
+
 /* First sample of the chunk that is no longer on the circle (cx, cy, r2): the first probe off the
  * circle with three of the next four off as well. n_samps = none. */
 static __attribute__((noinline)) uint32_t dcf_find_step(const uint32_t *src, uint32_t ws, uint32_t n_samps,
@@ -152,26 +162,42 @@ static __attribute__((noinline)) uint32_t dcf_find_step(const uint32_t *src, uin
     return n_samps;
 }
 
-/* Chord sums over all probes of a chunk, no radius gate (after a step or without a known radius) */
+/* Blanking pulses. On the N3 the receiver output is replaced for about 32 samples at every 1 ms subframe
+ * (14 samples at some half subframes): a constant far outside the carrier circle, after which the stream is
+ * back on the old circle with the old DC (raw I/Q ring dumps, 2026-12-15/16). That is not a DC step. Taken
+ * as one, it cost a wrong DC for the next 512..2500 samples: the dotted streak after each dash.
+ * A pulse puts 1 or 2 probes far outside the circle, so up to DCF_PULSE_PROBES far probes in a chunk are
+ * pulses: left out of every fit, and the DC stays. More than that is the carrier itself on a circle that
+ * has moved by about its own radius (a step as large as the signal): bad probes, as before.
+ * (A scan for short far runs told the two apart no better on the dumps and did not fit the AP ITCM hole.) */
+#define DCF_PULSE_PROBES 3u
+/* The pulse is how a re-programming of the DC compensation starts: the new DC holds from its end. A cut
+ * therefore lands on the start of a pulse, and the first DCF_PULSE_SKIP samples behind a cut are not probed. */
+#define DCF_PULSE_SKIP 40u
+
+/* Chord sums over all probes of a chunk, no radius gate (after a step or without a known radius). Probes
+ * above the far limit lim around (cx, cy) are blanking pulses and are left out (lim = 0xffffffff: none). */
 static __attribute__((noinline)) uint32_t dcf_fit_raw(const uint32_t *src, uint32_t ws, uint32_t n_samps,
+                                                      int32_t cx, int32_t cy, uint32_t lim,
                                                       int32_t *ocx, int32_t *ocy)
 {
     int64_t l[5];
     l[0] = 0; l[1] = 0; l[2] = 0; l[3] = 0; l[4] = 0;
     int32_t px = 0, py = 0;
-    uint32_t pp = 0u, n = 0u;
+    uint32_t pp = 0u, n = 0u, hv = 0u;
     const uint32_t pa = DCF_PA, pb = DCF_PB;      /* read once: DCF_PA may be a live setting */
     for (uint32_t k = 0u; k < n_samps; k += (k & 1u) ? pb : pa) {
         uint32_t w = src[k * ws];
+        if (dcf_far(w, cx, cy, lim)) continue;
         int32_t x = (int16_t)(w & 0xffffu), y = (int16_t)(w >> 16);
         uint32_t p = ((uint32_t)(x * x) + (uint32_t)(y * y)) >> 4;
-        if (k) {
+        if (hv) {
             int32_t dx = x - px, dy = y - py, dp = (int32_t)(p - pp);
             l[0] += (int64_t)dx * dx; l[1] += (int64_t)dx * dy; l[2] += (int64_t)dy * dy;
             l[3] += (int64_t)dx * dp; l[4] += (int64_t)dy * dp;
             n++;
         }
-        px = x; py = y; pp = p;
+        px = x; py = y; pp = p; hv = 1u;
     }
     return (n >= DCF_BLOCK) ? dcf_solve(l, ocx, ocy) : 0u;
 }
@@ -187,7 +213,12 @@ static __attribute__((noinline)) uint32_t dcf_update(
     uint32_t k = st->carry, n = st->n, nbad = st->nbad, have = st->have, pp = st->pp;
     int32_t px = st->px, py = st->py, sx = st->sx, sy = st->sy;
     uint32_t es = st->es, en = st->en, sp = st->sp, ng = st->ng;
-    uint32_t hot = st->hot, raw = st->raw, r2 = st->r2, tail = 0u;
+    uint32_t hot = st->hot, raw = st->raw, r2 = st->r2, tail = 0u, nfar = 0u;
+    /* blanking-pulse limit on |dI| + |dQ|: 3.5 x the envelope mean_abs (~0.64 r, so ~2.2 r; a sample on the
+     * circle reaches 1.41 r). From the envelope and not from r2, because r2 is unknown in every chunk after a
+     * level change, and an ungated pulse probe wrecks that chunk's fit. None without an envelope. */
+    const uint32_t ma0 = io_mean_abs ? *io_mean_abs : 0u;
+    const uint32_t far_lim = ma0 ? (ma0 * 7u >> 1) + 16u : 0xffffffffu;
     /* radius gate: 6 % (12 % while the offset settles), open without a known radius */
     const uint32_t gate = (raw == 0u && r2 != 0u) ? (r2 >> (hot ? DCF_GATE_SH - 1u : DCF_GATE_SH)) + DCF_GATE_ADD
                                                   : 0xffffffffu;
@@ -199,7 +230,12 @@ static __attribute__((noinline)) uint32_t dcf_update(
         int32_t y = (int16_t)(w >> 16);
         int32_t di = x - dci, dq = y - dcq;
         uint32_t d2 = (uint32_t)(di * di) + (uint32_t)(dq * dq);
-        if (((d2 > r2) ? d2 - r2 : r2 - d2) <= gate) {
+        /* far outside a known circle: a blanking pulse, kept out of the fit even while the gate is open */
+        if (di < 0) di = -di;
+        if (dq < 0) dq = -dq;
+        const uint32_t l1n = (uint32_t)(di + dq);         /* |dI| + |dQ|: far test and envelope */
+        const uint32_t far = (l1n > far_lim) ? 1u : 0u;
+        if (!far && ((d2 > r2) ? d2 - r2 : r2 - d2) <= gate) {
             uint32_t p = ((uint32_t)(x * x) + (uint32_t)(y * y)) >> 4;
             if (have) {
                 int32_t dx = x - px, dy = y - py, dp = (int32_t)(p - pp);
@@ -214,13 +250,12 @@ static __attribute__((noinline)) uint32_t dcf_update(
             sx += x; sy += y; sp += p >> 4; ng++;
             tail = 0u;
         } else {
-            nbad++;
+            if (far) nfar++;                              /* pulse or step: settled after the loop */
+            else nbad++;
             tail++;
         }
         if (io_mean_abs) {
-            if (di < 0) di = -di;
-            if (dq < 0) dq = -dq;
-            es += (uint32_t)(di + dq);
+            es += l1n;
             if (++en >= 8u) {
                 uint32_t ma = es >> 4;
                 uint32_t cur = *io_mean_abs;
@@ -230,17 +265,24 @@ static __attribute__((noinline)) uint32_t dcf_update(
         }
     }
     uint32_t carry = k - n_samps, cut = 0u;
+    uint32_t plim = far_lim;                              /* far limit of the raw fit: skips the pulses */
+    if (nfar > DCF_PULSE_PROBES) {
+        nbad += nfar;
+        plim = 0xffffffffu;                               /* not pulses: the raw fit takes every probe */
+    }
     if (n + nbad >= DCF_BLOCK) {
         int32_t lx = 0, ly = 0;
         uint32_t fitted = 0u, stepped = 0u;
         if (nbad >= 4u || tail >= 2u) {
             /* probes off the circle: the DC stepped (or the level changed, or there is no carrier) */
-            uint32_t c = (o_cut && n_samps >= 128u) ? (dcf_find_step(src, ws, n_samps, dci, dcq, r2) & ~7u) : 0u;
+            /* no cut search in a chunk with pulses: it would cut at the pulse */
+            uint32_t c = (o_cut && n_samps >= 128u && (nfar == 0u || plim == 0xffffffffu))
+                       ? (dcf_find_step(src, ws, n_samps, dci, dcq, r2) & ~7u) : 0u;
             if (c >= 64u && c < (n_samps & ~7u)) {
                 cut = c;                                  /* old DC up to the step, restart behind it */
-                carry = 0u; have = 0u;
+                carry = DCF_PULSE_SKIP; have = 0u;        /* and behind the blanking pulse the step starts with */
                 stepped = 1u;
-            } else if (dcf_fit_raw(src, ws, n_samps, &lx, &ly)) {
+            } else if (dcf_fit_raw(src, ws, n_samps, dci, dcq, plim, &lx, &ly)) {
                 int32_t jx = lx - dci; if (jx < 0) jx = -jx;
                 int32_t jy = ly - dcq; if (jy < 0) jy = -jy;
                 if (jx + jy > DCF_STEPD) {
@@ -301,6 +343,17 @@ static __attribute__((noinline)) uint32_t dcf_update(
     st->es = es; st->en = en; st->r2 = r2;
     st->hot = hot; st->raw = raw;
     return ((uint32_t)(uint16_t)(int16_t)dci) | ((uint32_t)(uint16_t)(int16_t)dcq << 16);
+}
+
+/**
+ * Tells the tracker of a second lane that the first lane cut the chunk at a DC step: both receivers are
+ * re-programmed at the same sample, so this lane's next chunk starts with the blanking pulse as well.
+ * @param st  tracker state of the lane that got no cut of its own
+ */
+static inline void dcf_note_cut(dcf_t *st)
+{
+    st->carry = DCF_PULSE_SKIP;
+    st->have = 0u;
 }
 /* DCF-END */
 

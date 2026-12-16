@@ -33,6 +33,7 @@ typedef unsigned long      size_t;
 #define NULL ((void *)0)
 
 #include "cvbs/cvbs.h"
+#include "cvbs/cvbs_doc.h"
 #include "dvr_mjpeg.h"
 #include "dvr_mp4.h"
 #include "sdr_gain.h"
@@ -2689,6 +2690,13 @@ static void dump_note(u64 wr, u32 status)
  * strip decoder leaves rows inside a hole to the concealment instead of losing the field. */
 #define FM_FLAG_GAP_FILL 8192u
 static volatile u32 g_gapfill = 1u;
+/* Dropout compensator for the receiver's 1 ms blanking pulses (cvbs/cvbs_doc.h; analog.cmd: set-doc 0|1).
+ * Runs in bb_ring_push() on the main thread. The decode worker publishes the line length it measured. */
+static volatile u32 g_doc_on = 1u;
+static volatile u32 g_doc_line_q8 = 0u;   /* line length in samples, Q8; 0 = decoder not locked */
+static volatile u32 g_doc_lines = 2u;     /* lines back for a patch: 2 NTSC, 4 PAL */
+static u32          g_doc_fs = 0u;        /* sample rate g_doc was reset for */
+static cvbs_doc_t   g_doc;
 /* Circle-fit DC for the CP offload (ported from djAI; analog.cmd: set-dcfit 0|1): the hook fits the
  * receiver's stepping DC offset per <= 512 samples instead of the CP's slow mean tracker. */
 #define FM_FLAG_DC_FIT 16384u
@@ -2863,6 +2871,15 @@ static void bb_ring_push(const u8 *src, u32 n)
     for (u32 h = 0u; h < hnp; h++)
         if (hpb[h] > hpa[h]) bb_ring_fill(wr + hpa[h], hpb[h] - hpa[h], (u8)(g_fill_byte & 0xffu));
     u64 nwr = wr + (u64)n;
+    if (g_doc_on) {
+        /* conceal the blanking pulses before the worker may read these samples (wr is published below) */
+        const u32 fs = g_cv_fs;
+        if (fs != g_doc_fs) { cvbs_doc_reset(&g_doc, fs); g_doc_fs = fs; }
+        cvbs_doc_run(&g_doc, g_bb_ring, (u64)BB_RING_MASK, nwr,
+                     __atomic_load_n(&g_bb_epoch_start_wr, __ATOMIC_ACQUIRE),
+                     __atomic_load_n(&g_doc_line_q8, __ATOMIC_RELAXED),
+                     __atomic_load_n(&g_doc_lines, __ATOMIC_RELAXED));
+    }
     __atomic_store_n(&g_bb_wr, nwr, __ATOMIC_RELEASE);
     {
         const u32 pi = g_pt_i;
@@ -4034,6 +4051,10 @@ static void demod_worker_main(void)
 
         if (o.locked) {
             g_fill_byte = (u32)cvbs_fill_byte(g_cv);
+            if (st->line_len > 100.0) {
+                __atomic_store_n(&g_doc_lines, (st->std == CVBS_PAL) ? 4u : 2u, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_doc_line_q8, (u32)(st->line_len * 256.0 + 0.5), __ATOMIC_RELAXED);
+            }
             g_locked_ntsc = (st->std == CVBS_NTSC && g_std_override != 2) ? 1 : 0;
             g_last_good_us = t1;
             g_nolock_streak = 0u;
@@ -4132,6 +4153,9 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_cp, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " dsp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_dsp, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
+                /* dropout compensator: windows learned / samples per ms patched (racy read, log only) */
+                pp = buf_str(pp, " doc="); pp = buf_u64(pp, (u64)g_doc.n_win);
+                pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)(g_doc.n_mask << DOC_BIN_SH));
                 *pp++ = '\n';
                 sys_write(1, pb, (size_t)(pp - pb));
                 p_fields = p_steps = p_late = p_conc = 0u;
@@ -5261,6 +5285,9 @@ int c_main(int argc, char **argv)
                             __atomic_store_n(&g_scale_native, sn, __ATOMIC_RELAXED);
                         } else if (starts_with(line, "set-inlinegain ")) {
                             g_inline_gain = (parse_dec(line + 15) != 0) ? 1u : 0u;   /* A/B the gain-step stutter fix */
+                        } else if (starts_with(line, "set-doc ")) {
+                            g_doc_on = (parse_dec(line + 8) != 0) ? 1u : 0u;      /* A/B the dropout compensator */
+                            g_doc_fs = 0u;                                         /* learn again when turned on */
                         } else if (starts_with(line, "set-gapfill ")) {
                             g_gapfill = (parse_dec(line + 12) != 0) ? 1u : 0u;   /* next stream request */
                         } else if (starts_with(line, "set-rxbw ")) {

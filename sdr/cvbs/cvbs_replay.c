@@ -1,6 +1,7 @@
 /* cvbs_replay.c - host tool: feed a daemon "bbdump" capture (.bbd) through the decoder as the daemon does
  * (1 MiB ring, ~1 ms chunks, marker runs -> holes blank-filled with cvbs_fill_byte()), write fields as PPM.
- *   cvbs_replay in.bbd outdir [-n fields_to_write] [-d deint] [-s first_field_to_write] [-m (mono)] */
+ *   cvbs_replay in.bbd outdir [-n fields_to_write] [-d deint] [-s first_field_to_write] [-m (mono)]
+ *   -P: without the blanking-pulse dropout compensator (cvbs_doc.h), which is on as in the daemon */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include "cvbs.h"
+#include "cvbs_doc.h"
 #ifdef CVBS_PROF
 extern double cvbs_prof[8];
 #endif
@@ -66,6 +68,7 @@ int main(int argc, char **argv)
     unsigned fs_hz = 15360000u;   /* -f: input rate (N3 AP path: 10240000) */
     int nwrite = 8, first = 0, deint = 0, mono = 0, deadline = 0, no_tnr = 0, sat = 0, fp16 = 0, sharp = 0;   /* -D: close a field early while the head is in a hole, as the daemon's deadline does */
     int click_med = 0, cm_t3 = 30, cm_t5 = 100;   /* -M / -T: FM click filter (cvbs_cfg_t.click_med) */
+    int doc_on = 1;                                /* -P: dropout compensator off */
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "-n") && i + 1 < argc) nwrite = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) first = atoi(argv[++i]);
@@ -78,6 +81,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-f") && i + 1 < argc) fs_hz = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "-t")) g_wall = 1;
         else if (!strcmp(argv[i], "-D")) deadline = 1;
+        else if (!strcmp(argv[i], "-P")) doc_on = 0;
         else if (!strcmp(argv[i], "-M") && i + 1 < argc) click_med = atoi(argv[++i]);   /* 0, 3, 5, -1 = auto */
         else if (!strcmp(argv[i], "-T") && i + 2 < argc) { cm_t3 = atoi(argv[++i]); cm_t5 = atoi(argv[++i]); }
     }
@@ -118,6 +122,8 @@ int main(int argc, char **argv)
     cfg.cm_t3 = cm_t3;
     cfg.cm_t5 = cm_t5;
     cvbs_init(d, &cfg);
+    static cvbs_doc_t doc;
+    cvbs_doc_reset(&doc, doc_on ? fs_hz : 0u);
     static uint32_t frame[640 * 576];
     cvbs_span_t vh[32];
     cvbs_view_t v = { ring, RING - 1, wr0, wr0, vh, 0 };
@@ -134,6 +140,11 @@ int main(int argc, char **argv)
             if (b == 0x7f || b == 0x80)
                 for (int k = 0; k < nall; k++) if (pos >= all[k].s && pos < all[k].e) { b = fill; break; }
             ring[pos & (RING - 1)] = b;
+        }
+        {   /* as bb_ring_push does: conceal the blanking pulses before the decoder reads the samples */
+            const cvbs_stats_t *ds = cvbs_stats(d);
+            const uint32_t lq8 = (ds->line_len > 100.0) ? (uint32_t)(ds->line_len * 256.0 + 0.5) : 0u;
+            cvbs_doc_run(&doc, ring, RING - 1, wr0 + off + n, wr0, lq8, ds->std == CVBS_PAL ? 4u : 2u);
         }
         v.wr = wr0 + off + n;
         v.n_holes = 0;
@@ -189,6 +200,8 @@ int main(int argc, char **argv)
            fields, len / 15.36e6, tdec * 1e3, fields ? tdec * 1e3 / fields : 0.0, st->strips, st->rows_concealed,
            fields ? 100.0 * st->rows_concealed / (fields * 240.0) : 0.0, st->cuts, st->reacq, st->slips, st->weak, st->late, st->vsync_fix);
     printf("== click_rate %.4f (perf clk=%u)\n", st->click_rate, (unsigned)(st->click_rate * 1000.0f));
+    printf("== doc: %u windows, %u samples per ms masked, %llu samples patched\n", doc.n_win, doc.n_mask << DOC_BIN_SH,
+           (unsigned long long)doc.patched);
 #ifdef CVBS_PROF
     printf("== prof ms/field: vsync %.3f measure %.3f fit %.3f load %.3f render %.3f conceal %.3f\n",
            cvbs_prof[0] * 1e3 / fields, cvbs_prof[1] * 1e3 / fields, cvbs_prof[2] * 1e3 / fields,
