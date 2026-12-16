@@ -195,15 +195,16 @@ def push(local_path, remote_path, serial=None):
     if not basename:
         raise SystemExit("remote path must name a file (flat file in /vendor root)")
 
-    # Stage the bytes on the device first: write to /data/local/tmp (shell_data_file
-    # is NOT writable from dji_services, so we push the staging file via adb as su
-    # to a location dji_services can read — but su can't write vendor_file either.
-    # Instead: push staging to /data/local/tmp via adb (su CAN write system_data_file
-    # /data), then dji_services reads it and writes to /vendor. dji_services CAN read
-    # system_data_file (map+read+open allowed).
-    # Stage in /data/dji (system_data_file): dji_services can read/write there
-    # (the boot hook writes /data/dji/perma.log from dji_services). /data/local/tmp
-    # is shell_data_file, which dji_services cannot read.
+    # Stage the bytes on the device first. On N3 fw 01.00.0900, /data/local/tmp
+    # is labelled system_data_file (not shell_data_file as an earlier version of
+    # this comment claimed), and dji_services can both read and write there —
+    # verified directly: a touch/rm and a cat of a live file both succeeded from
+    # a dji_services shell. /data/dji is used below mainly because it's already
+    # known to exist and be dji_services-writable (the boot hook writes
+    # /data/dji/perma.log from dji_services); /data/local/tmp/odji is an
+    # equally valid staging area on this build if /data/dji is absent. Either
+    # way su cannot write vendor_file, which is why this stays a two-domain
+    # procedure.
     stage = "/data/dji/.vendor_push_stage"
     print(f"1/5 staging {local_path} ({local_size} bytes) -> {stage}")
     r = adb("push", local_path, stage, serial=serial, timeout=120)

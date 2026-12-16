@@ -152,6 +152,17 @@ To build `die_probe` standalone:
 
 ## Run & Restore
 
+> **UI launch domain:** plain `./sdr/odji_analog_start.sh` (no `--no-ui`)
+> restarts `dji_glasses` over `adb shell` (`su:s0`), which breaks DCS/O4
+> networking on fw 01.00.0900 ("Connection failed", no stock sidebar) even
+> though the daemon and mods both start correctly — see
+> [`../mods/README.md`](../mods/README.md) and
+> [`../findings/root-and-security/selinux-and-injection.md`](../findings/root-and-security/selinux-and-injection.md).
+> Use `--no-ui` for daemon-only testing (RF/decode work, no `dji_glasses`
+> restart), or see [`../mods/host/README-manager.md`](../mods/host/README-manager.md)'s
+> "Option B: manual ADB install" for a full UI test that preserves DCS by
+> launching from the `dji_services` domain with the mods in `/vendor`.
+
 ```sh
 # 1. Full volatile bringup + deploy + 47-ch scan + start s2_sdr_daemon
 ./sdr/odji_analog_start.sh
