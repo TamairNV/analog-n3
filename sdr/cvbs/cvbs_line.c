@@ -186,13 +186,25 @@ static void unwrap_in(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b
     const float ut = d->uw_thr;
     if (ut < -500.0f) return;
     const float bt = d->blank + 0.7f * (float)d->std->span_ratio * d->sync_h;
+    /* A wrapped white area is one run in the signal, but noise splits it into sub-runs. With noise, only
+     * the leading sub-run touches bright picture; the tail then stays negative and draws small horizontal
+     * black ticks on bright scenes. Once a wrapped run is found, unwrap the rest of its zone around it:
+     * everything still below the sync tip is wrapped (or a noise gap inside the wrapped area). Blanking
+     * and ordinary dark picture sit above the tip, so the extension stops there. */
+    const float wh = d->tip;
     for (int i = 0; i < nin;) {                     /* runs below ut: unwrap if bright picture touches either end */
         if (x[i] >= ut) { i++; continue; }
         int e = i;
         while (e < nin && x[e] < ut) e++;
-        if ((i > 0 && x[i - 1] > bt) || (e < nin && x[e] > bt))
-            for (int k = i; k < e; k++) x[k] += 256.0f;
-        i = e;
+        if ((i > 0 && x[i - 1] > bt) || (e < nin && x[e] > bt)) {
+            int s = i, t = e;
+            while (s > 0 && x[s - 1] < wh) s--;
+            while (t < nin && x[t] < wh) t++;
+            for (int k = s; k < t; k++) x[k] += 256.0f;
+            i = t;
+        } else {
+            i = e;
+        }
     }
 }
 

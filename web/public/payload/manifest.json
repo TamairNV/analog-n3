@@ -44,8 +44,8 @@
       "mode": "ram",
       "targetType": "vendor-stage",
       "permission": 493,
-      "size": 419952,
-      "sha256": "ca77bcca87fa5b154852519f26f5dec44c7d7675d23438b1ab7f8f91128f8cd2",
+      "size": 420016,
+      "sha256": "29323567a47d918d7e024870c5f0db77523a52c63ff0b533b9688851f9ff1818",
       "description": "ARM64 SDR, CVBS & Hardware H.264 MP4 DVR daemon (staged for /vendor)"
     },
     {

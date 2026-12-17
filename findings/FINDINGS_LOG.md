@@ -4,6 +4,12 @@ Newest first. Status: ✅ live-verified on hardware · ⚠️ static / host-veri
 
 ---
 
+## 2026-12-17
+
+| Finding | Status | Source |
+|---|---|---|
+| **Black ticks on bright scenes are the tail of a noise-split wrapped-white run.** N3 FM int8 wraps past +127 (~135 IRE). `unwrap_in` unwrapped a run below `tip - 0.25*sync_h` only when its immediate neighbour was bright; at noise (CNR 16–22 dB) noise splits the wrapped region, so the leading sub-run is unwrapped but the tail stays negative and renders as black horizontal ticks. Host repro: `test_cvbs bright` dark garbage at 10.24 MSPS CNR22 3.89 % (15.36 MSPS CNR22 4.98 %, CNR16 21.75 %). Once a wrapped run is found, unwrap its remaining zone below `tip` around it: dark garbage 0.000 % at 10.24/15.36 MSPS CNR22 (15.36 CNR16 1.32 %), all other modes unchanged. | ⚠️ host-verified, not yet on goggles | `sdr/cvbs/cvbs_line.c` `unwrap_in`, `test_cvbs bright` (this commit) |
+
 ## 2026-12-15
 
 | Finding | Status | Source |

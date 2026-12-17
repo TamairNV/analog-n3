@@ -430,15 +430,21 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && !strcmp(argv[1], "bright")) {          /* white past +127 on the N3's FM scale */
         const double cn[] = { 0, 30, 22 };
+        const double fs[] = { 10.24e6, 15.36e6 };
+        const double cn15[] = { 0, 30, 22 };
         int bad = 0;
-        for (int i = 0; i < 3; i++) {
-            gen_t g = { &CVBS_STD_NTSC_M, 10.24e6, cn[i], 0.6, 0, 3 };
-            g.sync_codes = 50; g.blank_codes = -34;
-            static bright_ctx_t bc; bc.n = bc.dark = 0; bc.sum_hi = 0; bc.nhi = 0; bc.sat = 0;
-            run_t r = run(&g, (long)(0.4 * 10.24e6), bright_cb, &bc);
-            printf("CNR %4.1f fields %2d: >100 IRE area: dark garbage %.3f%%, mean Y %.1f, false colour %.3f\n", cn[i], r.fields,
-                   bc.n ? 100.0 * bc.dark / bc.n : 0, bc.nhi ? bc.sum_hi / bc.nhi : 0, bc.n ? bc.sat / bc.n : 0);
-            bad += bc.n && bc.dark * 100 > bc.n;
+        for (int f = 0; f < 2; f++) {
+            const double *c = f ? cn15 : cn;
+            for (int i = 0; i < 3; i++) {
+                gen_t g = { &CVBS_STD_NTSC_M, fs[f], c[i], 0.6, 0, 3 };
+                g.sync_codes = 50; g.blank_codes = -34;
+                static bright_ctx_t bc; bc.n = bc.dark = 0; bc.sum_hi = 0; bc.nhi = 0; bc.sat = 0;
+                run_t r = run(&g, (long)(0.4 * fs[f]), bright_cb, &bc);
+                printf("fs %2.2f CNR %4.1f fields %2d: >100 IRE area: dark garbage %.3f%%, mean Y %.1f, false colour %.3f\n",
+                       fs[f] / 1e6, c[i], r.fields,
+                       bc.n ? 100.0 * bc.dark / bc.n : 0, bc.nhi ? bc.sum_hi / bc.nhi : 0, bc.n ? bc.sat / bc.n : 0);
+                bad += bc.n && bc.dark * 100 > bc.n;
+            }
         }
         return bad != 0;
     }

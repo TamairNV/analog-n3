@@ -25,7 +25,7 @@ jobs:
           gcc -O2 -Wall -Wextra test_fm_s8_ap.c -lm -o /tmp/t_fm && /tmp/t_fm
           gcc -O2 -Wall -Wextra test_dvr_mjpeg.c -o /tmp/t_dvr && /tmp/t_dvr
           gcc -O2 -Wall -Wextra test_dvr_mp4.c -o /tmp/t_dvr_mp4 && /tmp/t_dvr_mp4
-          gcc -O2 -Wall -Wextra cvbs/test_cvbs.c cvbs/cvbs.c cvbs/cvbs_sync.c cvbs/cvbs_line.c cvbs/cvbs_field.c -lm -o /tmp/t_cvbs && /tmp/t_cvbs
+          gcc -O2 -Wall -Wextra cvbs/test_cvbs.c cvbs/cvbs.c cvbs/cvbs_sync.c cvbs/cvbs_line.c cvbs/cvbs_field.c -lm -o /tmp/t_cvbs && /tmp/t_cvbs && /tmp/t_cvbs bright
           gcc -O2 -Wall -Wextra cvbs/test_cvbs_weak.c cvbs/cvbs.c cvbs/cvbs_sync.c cvbs/cvbs_line.c cvbs/cvbs_field.c -lm -o /tmp/t_cvbs_weak && /tmp/t_cvbs_weak
       - name: mods host unit tests
         run: |
