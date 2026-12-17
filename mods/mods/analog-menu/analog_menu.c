@@ -133,6 +133,7 @@ typedef struct {
     int aspect;          /* 0 4:3, 1 16:9, 2 ZOOM */
     int scale_native;    /* 0 FULL 1080 (smooth 2.25x, 1440x1080), 1 NATIVE 2X (exact 1280x960 crisp, NTSC) */
     int antenna;         /* 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1, 5 DUAL MRC (ANT2+3) */
+    int ant_set;         /* 1 = antenna chosen explicitly (old configs without it migrate AUTO -> DUAL) */
     int gain;            /* 0 AUTO, 1..10 */
     int startup;         /* 0 ALWAYS DIGITAL, 1 REMEMBER */
 
@@ -811,7 +812,8 @@ void am_settings_defaults(am_settings_t *s)
     s->scan_bands = 1;         /* COMMON 48 */
     s->aspect = 0;             /* 4:3 */
     s->scale_native = 0;       /* FULL 1080 (default; smooth NEON 2.25x, works on PAL & NTSC) */
-    s->antenna = 0;            /* AUTO 4CH */
+    s->antenna = 5;            /* DUAL MRC (ANT2+3) default; falls back to AUTO if DUAL cannot run */
+    s->ant_set = 0;
     s->gain = 0;               /* AUTO */
     s->startup = 0;            /* ALWAYS DIGITAL */
     s->menu_side = 0;          /* LEFT */
@@ -918,6 +920,7 @@ void am_settings_parse(const char *text, am_settings_t *s)
     am_get_int(text, "scale_mode", &s->scale_native);
     am_get_int(text, "color_sat", &s->color_sat);
     am_get_int(text, "antenna", &s->antenna);
+    am_get_int(text, "ant_set", &s->ant_set);
     am_get_int(text, "gain", &s->gain);
     am_get_int(text, "startup", &s->startup);
     am_get_int(text, "menu_side", &s->menu_side);
@@ -985,6 +988,8 @@ void am_settings_parse(const char *text, am_settings_t *s)
     s->scale_native = am_clampi(s->scale_native, 0, 1);
     s->antenna = am_clampi(s->antenna, 0, 8);
     if (s->antenna > 5) s->antenna = 5; /* migrate legacy dual 6/7/8 -> clean 0x0c DUAL MRC (2+3) */
+    s->ant_set = s->ant_set ? 1 : 0;
+    if (!s->ant_set && s->antenna == 0) s->antenna = 5; /* legacy AUTO default -> DUAL 2+3 */
     s->gain = am_clampi(s->gain, 0, 10);
     s->startup = am_clampi(s->startup, 0, 1);
     s->menu_side = am_clampi(s->menu_side, 0, 1);
@@ -1012,7 +1017,7 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
     else snprintf(fine, sizeof fine, "%d", s->fine_tune);
     return snprintf(out, n,
         "mode=%d\nband=%s\nchannel=%d\nfreq_mhz=%d\nfine_tune=%s\n"
-        "standard=%d\nvideo_mode=%d\ncolor_sat=%d\ndeinterlace=%d\nscan_bands=%d\naspect=%d\nscale_mode=%d\nantenna=%d\n"
+        "standard=%d\nvideo_mode=%d\ncolor_sat=%d\ndeinterlace=%d\nscan_bands=%d\naspect=%d\nscale_mode=%d\nantenna=%d\nant_set=%d\n"
         "gain=%d\nstartup=%d\nmenu_side=%d\ntheme=%s\ntheme_idx=%d\n"
         "night_stock_ui=%d\nbrightness=%d\nhome_bg=%s\nidle_bg=%s\nbg_rev=%d\n"
         "dji_menu_beeps=%d\ndji_warnings=%d\nodji_menu_beeps=%d\n"
@@ -1022,7 +1027,7 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
         "dvr_log=%d\ndvr_quality=%d\ndebug=%d\ncontrast=%d\nsaturation=%d\n"
         "mirror=%d\nflip=%d\npreset_slot=%d\n",
         s->mode, AM_BANDS[s->band], s->channel, s->freq_mhz, fine,
-        s->standard, s->video_mode, s->color_sat, s->deinterlace, s->scan_bands, s->aspect, s->scale_native, s->antenna,
+        s->standard, s->video_mode, s->color_sat, s->deinterlace, s->scan_bands, s->aspect, s->scale_native, s->antenna, s->ant_set,
         s->gain, s->startup, s->menu_side, s->theme, s->theme_idx,
         s->night_stock_ui, s->brightness, s->home_bg, s->idle_bg, s->bg_rev,
         s->dji_menu_beeps, s->dji_warnings, s->odji_menu_beeps,
@@ -2437,6 +2442,7 @@ static int am_apply_pick(int row_id, int idx, am_ui_t *ui, am_settings_t *s,
         };
         int val = am_ant_pick_val(idx);
         s->antenna = am_clampi(val, 0, 5);
+        s->ant_set = 1;
         ui->dirty = 1; ui->backend_dirty = 1;
         am_toast(ui, at[s->antenna]);
         return AM_RES_APPLY;

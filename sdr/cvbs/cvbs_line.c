@@ -152,7 +152,6 @@ static int click_med_width(const cvbs_t *d)
         }                                                                                    \
     } while (0)
 
-#if defined(__aarch64__)
 /* Phase-impulse click repair at fs > 12 MSPS (ported from tinkerglass FM-CLICKS.md):
  * Near FM threshold, a single corrupted I/Q phase sample creates an opposite-sign doublet (a, b)
  * in the discriminator output. Single-sample despike breaks one half and leaves a large residual
@@ -210,6 +209,7 @@ static void aa_fir(const float *h, const float *in, float *out, int n)
 /* cvbs_line_load's input stage in half precision (cfg.fp16): clamp, FM click removal (or a median of mk samples)
  * and the 8-tap interpolation, 8 output pixels per pass (one 8-lane multiply each, then a pairwise-add tree).
  * Returns the click count (always the lone-click test, so the click rate does not depend on the filter). */
+#if defined(__aarch64__)
 __attribute__((target("fullfp16,neon")))
 static int load_px_f16(const cvbs_t *d, const int8_t *b1, int n1, const int8_t *b2, int nin, float lo, float hi, float sg,
                        float spk, float agree, uint64_t P, uint64_t Q, cvbs_scr_t *sc, float *px, int mk)
@@ -290,7 +290,7 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
     cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
     if (a->lam == lam) return;
     a->lam = lam;
-    a->ok = 0;
+    a->ok = a->dead = 0;
     const cvbs_std_t *S = d->std;
     const double pp = d->pp;
     const double pos0 = cvbs_gt(d, lam) + S->act_us0 * d->spu + (0.5 - PXO) * pp, pend = pos0 + (PX_N - 1) * pp;
@@ -307,6 +307,23 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
     const uint64_t mask = v->mask, rs = (uint64_t)i0 & mask;
     int n1 = (int)(mask + 1 - rs) < nin ? (int)(mask + 1 - rs) : nin;     /* split at the ring wrap */
     const int8_t *b1 = (const int8_t *)v->buf + rs, *b2 = (const int8_t *)v->buf;
+    /* A received line without a sync edge, or with nothing but noise, is none with a burst: the line grid
+     * runs on after the transmitter has gone, and noise must not be drawn in colour that long. */
+    if (d->lost[lam & (NAL - 1)]) {
+        int flat = 0, wild = 0, count = 0;
+        int start = nin / 8;
+        if (start < 1) start = 1;
+        for (int i = start; i < nin; i += 7) {
+            const int8_t b = (i < n1) ? b1[i] : b2[i - n1];
+            const int8_t pv = (i - 1 < n1) ? b1[i - 1] : b2[i - 1 - n1];
+            int diff = (int)b - (int)pv;
+            if (diff < 0) diff = -diff;
+            flat += diff == 0;
+            wild += (float)diff > 1.25f * span;
+            count++;
+        }
+        if (count > 0 && (flat == count || wild * 2 > count)) { a->dead = 1; return; }
+    }
     const float spk = 0.5f * span, agree = 0.25f * span;
     uint64_t P = (uint64_t)((pos0 - (double)i0) * 4294967296.0), Q = (uint64_t)(pp * 4294967296.0);
     float *px = a->px;
@@ -389,6 +406,26 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
     a->sth = (float)sn;
     a->bre = 2.0f * (zr * a->cth + zi * a->sth) / (float)(k1 - k0);
     a->bim = 2.0f * (zi * a->cth - zr * a->sth) / (float)(k1 - k0);
+    /* Post-burst porch subcarrier phasor: its amplitude tracks the noise level (colour killer reference),
+     * its phase agrees with the same phase line before when a burst is present in the noise. */
+    {
+        const int p0 = PXO + (int)((8.1 - S->act_us0) * d->spu / pp);
+        const int p1 = PXO + (int)((9.3 - S->act_us0) * d->spu / pp);
+        a->porch_amp = 0.0f; a->nre = 0.0f; a->nim = 0.0f;
+        if (p1 > p0 && p0 >= 0 && p1 <= PX_N) {
+            float pedestal = 0.0f, nr = 0.0f, ni = 0.0f;
+            for (int k = p0; k < p1; ++k) pedestal += px[k];
+            pedestal /= (float)(p1 - p0);
+            for (int k = p0; k < p1; ++k) {
+                const float y = px[k] - pedestal;
+                nr += y * d->lo_c[k];
+                ni -= y * d->lo_s[k];
+            }
+            a->porch_amp = 2.0f * m_sqrtf(nr * nr + ni * ni) / (float)(p1 - p0);
+            a->nre = nr * a->cth + ni * a->sth;
+            a->nim = ni * a->cth - nr * a->sth;
+        }
+    }
     a->ok = 1;
 }
 
@@ -422,6 +459,19 @@ static inline float cosang(float ar, float ai, float br, float bi)
     return (ar * br + ai * bi) / (m_sqrtf((ar * ar + ai * ai) * (br * br + bi * bi)) + 1e-12f);
 }
 
+/* Colour killer. Noise and no colour look alike by size once the noise on the line is as large as the burst
+ * (about 12 dB carrier to noise), but not by phase: the burst has the phase of the line comb_d before, noise has
+ * it within 45 deg on one line in four. Share of such lines at 8 dB, over AGREE_LINES: burst 0.60 NTSC, 0.51 PAL;
+ * 0.25 without colour, never above 0.35. An interferer is as steady as a burst, but also where no burst belongs,
+ * after it: the share there has to be at chance, or at least far closer to it.
+ * Weak-signal colour rule from OpenN3Display (GPL-3.0-or-later). */
+#define AGREE_LINES  256
+#define AGREE_COS    0.7071f
+#define AGREE_CHANCE 0.25f
+#define AGREE_ON     0.42f
+#define AGREE_HOLD   0.34f
+#define AGREE_STEP   0.80f        /* below it the bursts are too noisy to tell a step from chance */
+
 /* Burst reference for one row; sequential over a strip, whose lines (and the comb lines after it) are loaded.
  * EMA over lines against burst noise, but the burst also steps (the camera's line timing jumps across a hole and
  * wanders, by up to ~1 sample = 84 deg NTSC): a burst > 30 deg off the reference whose next two lines agree with
@@ -433,6 +483,9 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
     const cvbs_aline_t *a = slot(d, lam);
     const float span = (float)S->span_ratio * d->sync_h;
     float sw = 1.0f, br, bi;
+    const cvbs_aline_t *got = &d->al[lam & (NAL - 1)];
+    const int dead = got->lam == lam && (got->dead || (got->ok && d->lost[lam & (NAL - 1)]));
+    if (dead) d->agree -= d->agree * (1.0f / AGREE_LINES);
     if (a) {
         float bmag = m_sqrtf(a->bre * a->bre + a->bim * a->bim);
         float rm = m_sqrtf(d->ref_re * d->ref_re + d->ref_im * d->ref_im);
@@ -442,38 +495,51 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
             d->pal_pol = 0.9f * d->pal_pol + 0.1f * (side > 0.0f ? -alt : alt);
         }
         burst_axis(d, lam, &br, &bi, &sw);
+        const cvbs_aline_t *p = slot(d, lam - S->comb_d);          /* same phase, in PAL also the same V switch */
+        if (p && !dead) {
+            const float b = cosang(a->bre, a->bim, p->bre, p->bim) > AGREE_COS ? 1.0f : 0.0f;
+            const float n = cosang(a->nre, a->nim, p->nre, p->nim) > AGREE_COS ? 1.0f : 0.0f;
+            d->agree += (b - d->agree) * (1.0f / AGREE_LINES);
+            d->agree_n += (n - d->agree_n) * (1.0f / AGREE_LINES);
+        }
+        /* Noisy bursts: no steps, and an average over more lines, or the hue changes from line to line. */
+        const int clear = d->ref_mag > 2.6f * d->porch_amp;
+        const float k = clear ? 0.15f : clampf(0.03f + (d->agree - 0.6f) * (0.12f / 0.35f), 0.03f, 0.15f);
         int ema = 1;
-        if (rm > 0.05f * bmag && cosang(br, bi, d->ref_re, d->ref_im) < 0.866f && d->burst_rej < 8) {
+        if ((clear || d->agree > AGREE_STEP) && rm > 0.05f * bmag && cosang(br, bi, d->ref_re, d->ref_im) < 0.866f && d->burst_rej < 8) {
             float r1, i1, r2, i2, s1, s2;
             ema = 0;
             if (burst_axis(d, lam + 1, &r1, &i1, &s1) && burst_axis(d, lam + 2, &r2, &i2, &s2) &&
                 cosang(br, bi, r1, i1) > 0.94f && cosang(br, bi, r2, i2) > 0.94f) {
-                float sr = br + r1 + r2, si = bi + i1 + i2;
-                /* step: the three agreeing bursts' mean. Keeping the old magnitude froze a shrunken one after
-                 * drift, and the |ref|/|burst| killer then held colour off at full burst (clr=0, burst 50-82%). */
-                d->ref_re = sr * (1.0f / 3.0f); d->ref_im = si * (1.0f / 3.0f);
+                float sr = br + r1 + r2, si = bi + i1 + i2, m = rm / (m_sqrtf(sr * sr + si * si) + 1e-12f);
+                d->ref_re = sr * m; d->ref_im = si * m;          /* step: new direction, same magnitude */
                 d->burst_rej = 0;
             } else {
                 d->burst_rej++;
             }
         }
         if (ema) {
-            d->ref_re = 0.85f * d->ref_re + 0.15f * br;
-            d->ref_im = 0.85f * d->ref_im + 0.15f * bi;
+            d->ref_re += (br - d->ref_re) * k;
+            d->ref_im += (bi - d->ref_im) * k;
             d->burst_rej = 0;
         }
         d->ref_mag = 0.85f * d->ref_mag + 0.15f * bmag;
-        {   /* killer evidence: does this line's burst agree with the reference? (G3/AnalG3N style pairwise check) */
-            const float c = cosang(br, bi, d->ref_re, d->ref_im);
-            d->agree = 0.85f * d->agree + 0.15f * (c > 0.0f ? c : 0.0f);
-        }
+        d->porch_amp = 0.85f * d->porch_amp + 0.15f * a->porch_amp;
     }
     float rmag = m_sqrtf(d->ref_re * d->ref_re + d->ref_im * d->ref_im);
-    float norm = rmag / ((float)S->burst_amp * span), coh = d->agree;
-    if (!d->color_on && norm > 0.22f && coh > 0.70f) d->color_on = 1;
-    if (d->color_on && (norm < 0.10f || coh < 0.40f)) d->color_on = 0;
+    float norm = rmag / ((float)S->burst_amp * span), coh = d->ref_mag > 0.0f ? rmag / d->ref_mag : 0.0f;
+    /* By size for a clear burst, by phase for one in the noise; either is enough. */
+    const int steady = d->agree > (d->color_on ? AGREE_HOLD : AGREE_ON) &&
+                       d->agree - AGREE_CHANCE > (d->color_on ? 2.0f : 3.0f) * (d->agree_n - AGREE_CHANCE);
+    if (!d->color_on) {
+        if (norm > 0.26f && (steady || (coh > 0.62f && d->ref_mag > 2.6f * d->porch_amp))) d->color_on = 1;
+    } else if (norm < 0.08f || rmag < 1e-6f ||
+               (!steady && (d->ref_mag < 1.7f * d->porch_amp || (coh < 0.22f && d->agree < 0.6f)))) {
+        d->color_on = 0;
+    }
     d->st.burst = norm;
     d->st.color = d->color_on;
+
     rc->color = a && d->cfg.mode == CVBS_MODE_COLOR && d->color_on && S->fsc + 0.6e6 < 0.5 * (double)d->cfg.fs;
     if (!rc->color) return;
     rc->rre = d->ref_re / rmag;

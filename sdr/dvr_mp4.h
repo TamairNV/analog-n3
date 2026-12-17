@@ -1,6 +1,6 @@
 /*
  * dvr_mp4.h — Freestanding zero-libc Annex-B H.264 -> ISO BMFF (.mp4) muxer
- * and fast ARGB8888 -> NV12 640x480 converter for N3 hardware VENC DVR.
+ * and ARGB8888 -> NV12 1080p converter for N3 hardware VENC DVR.
  *
  * Designed for freestanding ARM64 s2_sdr_daemon (-nostdlib -nostdinc) and
  * host C unit tests. Produces QuickTime / iOS / Android / Discord / VLC
@@ -452,72 +452,79 @@ static inline dvr_u32 dvr_mux_h264_to_mp4(const dvr_mp4_io_t *io_in, const dvr_m
                                    nal_buf, nal_cap, idx, max_frames);
 }
 
-/* Fast ARGB8888 (640 x src_h) -> NV12 (640 x 480) converter for hardware H.264 VENC.
- * On NTSC 640x240 fields, emits full 640x480 with smooth 50/50 vertical interpolation for odd rows
- * and exact 4:2:0 UV (one UV row per source field row -> zero vertical chroma subsampling cost). */
-static void dvr_argb_to_nv12_640x480(const dvr_u32 *src, dvr_u32 src_h, dvr_u8 *nv12)
+/* Hardware H.264 VENC output geometry (same 1080p surface as the live HD display). */
+#define DVR_HW_W           1920u
+#define DVR_HW_H           1080u
+#define DVR_HW_NV12_BYTES  (DVR_HW_W * DVR_HW_H * 3u / 2u)
+
+/* ARGB8888 (640 x src_h) -> NV12 (1920 x 1080) for hardware H.264 VENC.
+ * The source row is converted once to 640 Y + 320 U/V samples, then scaled as bytes: 16:9 stretches
+ * full width (3x horizontal); 4:3 pillarboxes 1440x1080 (240 px black each side: Y=16, UV=128).
+ * One thread, nearest-neighbour scaling with exact 4:2:0 UV (every even dest row writes its UV row). */
+static void dvr_argb_to_nv12_1080p(const dvr_u32 *src, dvr_u32 src_h, int aspect_16_9, dvr_u8 *nv12)
 {
-    dvr_u8 *y_plane  = nv12;
-    dvr_u8 *uv_plane = nv12 + 640u * 480u;
     if (src_h == 0u) return;
+    dvr_u8 *y_plane  = nv12;
+    dvr_u8 *uv_plane = nv12 + DVR_HW_W * DVR_HW_H;
+    dvr_u8 yrow[640], urow[320], vrow[320];
+    dvr_u32 cached_sy = 0xffffffffu;
 
-    if (src_h == 240u) {
-        /* Fast exact 2x vertical path (NTSC 640x240 -> 640x480 progressive) */
-        for (dvr_u32 sy = 0u; sy < 240u; sy++) {
-            const dvr_u32 *row = src + sy * 640u;
-            dvr_u8 *yd = y_plane + (sy * 2u) * 640u;
-            dvr_u8 *uv = uv_plane + sy * 640u;
-            for (dvr_u32 x = 0u; x < 640u; x += 2u) {
-                dvr_u32 p0 = row[x], p1 = row[x + 1u];
-                dvr_s32 r0 = (dvr_s32)((p0 >> 16) & 0xffu), g0 = (dvr_s32)((p0 >> 8) & 0xffu), b0 = (dvr_s32)(p0 & 0xffu);
-                dvr_s32 r1 = (dvr_s32)((p1 >> 16) & 0xffu), g1 = (dvr_s32)((p1 >> 8) & 0xffu), b1 = (dvr_s32)(p1 & 0xffu);
-                dvr_s32 y0 = ((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16;
-                dvr_s32 y1 = ((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16;
-                yd[x]      = (dvr_u8)y0;
-                yd[x + 1u] = (dvr_u8)y1;
-                dvr_s32 sr = r0 + r1, sg = g0 + g1, sb = b0 + b1;
-                dvr_s32 u  = ((-38 * sr - 74 * sg + 112 * sb + 256) >> 9) + 128;
-                dvr_s32 v  = ((112 * sr - 94 * sg - 18 * sb + 256) >> 9) + 128;
-                uv[x]      = (dvr_u8)(u < 0 ? 0 : (u > 255 ? 255 : u));
-                uv[x + 1u] = (dvr_u8)(v < 0 ? 0 : (v > 255 ? 255 : v));
-            }
-        }
-        /* Smooth 50/50 vertical interpolation for odd Y rows */
-        for (dvr_u32 sy = 0u; sy < 239u; sy++) {
-            const dvr_u8 *ya = y_plane + (sy * 2u) * 640u;
-            const dvr_u8 *yb = y_plane + ((sy + 1u) * 2u) * 640u;
-            dvr_u8 *ym = y_plane + (sy * 2u + 1u) * 640u;
-            for (dvr_u32 x = 0u; x < 640u; x++) ym[x] = (dvr_u8)(((dvr_u32)ya[x] + (dvr_u32)yb[x] + 1u) >> 1);
-        }
-        mp4_copy(y_plane + 479u * 640u, y_plane + 478u * 640u, 640u);
-        return;
-    }
-
-    /* Generic height (e.g. PAL 288 -> 480): vertical scale with exact 4:2:0 UV */
-    for (dvr_u32 dy = 0u; dy < 480u; dy++) {
-        dvr_u32 sy = (dy * src_h) / 480u;
+    for (dvr_u32 dy = 0u; dy < DVR_HW_H; dy++) {
+        dvr_u32 sy = (dy * src_h) / DVR_HW_H;
         if (sy >= src_h) sy = src_h - 1u;
-        const dvr_u32 *row = src + sy * 640u;
-        dvr_u8 *yd = y_plane + dy * 640u;
-        if ((dy & 1u) == 0u) {
-            dvr_u8 *uv = uv_plane + (dy >> 1) * 640u;
+        if (sy != cached_sy) {
+            const dvr_u32 *row = src + sy * 640u;
             for (dvr_u32 x = 0u; x < 640u; x += 2u) {
-                dvr_u32 p0 = row[x], p1 = row[x + 1u];
-                dvr_s32 r0 = (dvr_s32)((p0 >> 16) & 0xffu), g0 = (dvr_s32)((p0 >> 8) & 0xffu), b0 = (dvr_s32)(p0 & 0xffu);
-                dvr_s32 r1 = (dvr_s32)((p1 >> 16) & 0xffu), g1 = (dvr_s32)((p1 >> 8) & 0xffu), b1 = (dvr_s32)(p1 & 0xffu);
-                yd[x]      = (dvr_u8)(((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
-                yd[x + 1u] = (dvr_u8)(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
-                dvr_s32 sr = r0 + r1, sg = g0 + g1, sb = b0 + b1;
-                dvr_s32 u  = ((-38 * sr - 74 * sg + 112 * sb + 256) >> 9) + 128;
-                dvr_s32 v  = ((112 * sr - 94 * sg - 18 * sb + 256) >> 9) + 128;
-                uv[x]      = (dvr_u8)(u < 0 ? 0 : (u > 255 ? 255 : u));
-                uv[x + 1u] = (dvr_u8)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                const dvr_u32 p0 = row[x], p1 = row[x + 1u];
+                const dvr_s32 r0 = (dvr_s32)((p0 >> 16) & 0xffu), g0 = (dvr_s32)((p0 >> 8) & 0xffu), b0 = (dvr_s32)(p0 & 0xffu);
+                const dvr_s32 r1 = (dvr_s32)((p1 >> 16) & 0xffu), g1 = (dvr_s32)((p1 >> 8) & 0xffu), b1 = (dvr_s32)(p1 & 0xffu);
+                yrow[x]      = (dvr_u8)(((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
+                yrow[x + 1u] = (dvr_u8)(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
+                const dvr_s32 sr = r0 + r1, sg = g0 + g1, sb = b0 + b1;
+                dvr_s32 u = ((-38 * sr - 74 * sg + 112 * sb + 256) >> 9) + 128;
+                dvr_s32 v = ((112 * sr - 94 * sg - 18 * sb + 256) >> 9) + 128;
+                u = u < 0 ? 0 : (u > 255 ? 255 : u);
+                v = v < 0 ? 0 : (v > 255 ? 255 : v);
+                urow[x >> 1] = (dvr_u8)u;
+                vrow[x >> 1] = (dvr_u8)v;
+            }
+            cached_sy = sy;
+        }
+
+        dvr_u8 *yd = y_plane + dy * DVR_HW_W;
+        if (aspect_16_9) {
+            for (dvr_u32 sx = 0u; sx < 640u; sx++) {
+                const dvr_u8 y = yrow[sx];
+                dvr_u8 *d = yd + sx * 3u;
+                d[0] = y; d[1] = y; d[2] = y;
             }
         } else {
-            for (dvr_u32 x = 0u; x < 640u; x++) {
-                dvr_u32 p = row[x];
-                dvr_s32 r = (dvr_s32)((p >> 16) & 0xffu), g = (dvr_s32)((p >> 8) & 0xffu), b = (dvr_s32)(p & 0xffu);
-                yd[x] = (dvr_u8)(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+            for (dvr_u32 x = 0u; x < 240u; x++) yd[x] = 16u;
+            for (dvr_u32 dx = 0u; dx < 1440u; dx++) {
+                dvr_u32 sx = (dx * 4u) / 9u;          /* 1440 = 640 * 9/4 */
+                if (sx >= 640u) sx = 639u;
+                yd[240u + dx] = yrow[sx];
+            }
+            for (dvr_u32 x = 1680u; x < DVR_HW_W; x++) yd[x] = 16u;
+        }
+
+        if ((dy & 1u) == 0u) {
+            dvr_u8 *uvd = uv_plane + (dy >> 1) * DVR_HW_W;
+            if (aspect_16_9) {
+                for (dvr_u32 p = 0u; p < 320u; p++) {
+                    dvr_u8 *d = uvd + p * 6u;
+                    const dvr_u8 u = urow[p], v = vrow[p];
+                    d[0] = u; d[1] = v; d[2] = u; d[3] = v; d[4] = u; d[5] = v;
+                }
+            } else {
+                for (dvr_u32 p = 0u; p < 120u; p++) { uvd[p * 2u] = 128u; uvd[p * 2u + 1u] = 128u; }
+                for (dvr_u32 p = 0u; p < 720u; p++) {
+                    dvr_u32 sp = (p * 4u) / 9u;      /* 720 dest pairs from 320 source pairs */
+                    if (sp >= 320u) sp = 319u;
+                    dvr_u8 *d = uvd + (120u + p) * 2u;
+                    d[0] = urow[sp]; d[1] = vrow[sp];
+                }
+                for (dvr_u32 p = 840u; p < 960u; p++) { uvd[p * 2u] = 128u; uvd[p * 2u + 1u] = 128u; }
             }
         }
     }

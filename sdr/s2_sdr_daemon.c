@@ -1176,7 +1176,7 @@ static s32 g_finetune_nf = 0;
 static volatile int g_locked_ntsc = 0;
 
 /* ---- Async Non-Blocking Analog MJPEG-in-AVI DVR Engine ----------------- */
-#define DVR_SRC_MAX_H 288u
+#define DVR_SRC_MAX_H 576u
 #define DVR_RING_SLOTS 4u
 typedef struct {
     u32  src_h;
@@ -1195,8 +1195,9 @@ typedef struct {
 static u32              g_dvr_ring[DVR_RING_SLOTS][CANVAS_W * DVR_SRC_MAX_H] __attribute__((aligned(64)));
 static dvr_job_meta_t   g_dvr_meta[DVR_RING_SLOTS];
 static u32              g_dvr_canvas[CANVAS_W * CANVAS_H] __attribute__((aligned(64)));
-static dvr_u8           g_dvr_nv12[640u * 480u * 3u / 2u] __attribute__((aligned(64)));
+static dvr_u8           g_dvr_nv12[DVR_HW_NV12_BYTES] __attribute__((aligned(64)));
 static dvr_u8           g_dvr_jpg[8u + DVR_JPEG_CAP + 4u];
+static dvr_u8           g_dvr_nal[1024u * 1024u] __attribute__((aligned(64))); /* muxer NAL buffer (1080p IDR) */
 static dvr_idx_entry_t  g_dvr_idx[DVR_MAX_FRAMES];
 static dvr_u16          g_dvr_dt_ms[DVR_MAX_FRAMES];
 static u8               g_dvr_stack[65536u] __attribute__((aligned(16)));
@@ -2392,7 +2393,7 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
     buf[n] = 0;
     /* O09: band= / channel= are parsed into locals and committed only as a tunable
      * pair, so a legacy conf holding an untunable channel keeps the prior tunable one. */
-    int cf_b = -1, cf_c = -1;
+    int cf_b = -1, cf_c = -1, cf_ant = -1, cf_ant_set = 0;
     const u32 e_band = *band, e_ch = *ch;
     char *line = buf;
     while (*line) {
@@ -2478,12 +2479,9 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
             }
         } else if (starts_with(line, "antenna=")) {
             int v = parse_dec(line + 8);
-            if (v == 5) {   /* saved menu "DUAL": DUAL 2+3 needs the CP (M7 cannot keep up) */
-                __atomic_store_n(&g_cp_want, 1u, __ATOMIC_RELEASE);
-                *ant = 5u;
-            } else if (v >= 0 && v <= 8) {
-                *ant = (v >= 5) ? 5u : (u32)v;
-            }
+            if (v >= 0 && v <= 8) cf_ant = (v >= 5) ? 5 : v;
+        } else if (starts_with(line, "ant_set=")) {
+            cf_ant_set = parse_dec(line + 8) ? 1 : 0;
         } else if (starts_with(line, "fine_tune=") || starts_with(line, "finetune=")) {
             /* The menu saves "fine_tune=" (auto | -3..3 MHz); "finetune=" is the old key. AUTO is
              * the nominal channel for now (no carrier tracking yet). 1 nf step = 1 MHz. */
@@ -2503,6 +2501,11 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
         if (!saved) break;
         line = nl + 1;
         while (*line == '\n' || *line == '\r') line++;
+    }
+    if (cf_ant >= 0) {
+        if (cf_ant == 0 && !cf_ant_set) cf_ant = 5; /* legacy AUTO default -> DUAL 2+3 */
+        if (cf_ant == 5) __atomic_store_n(&g_cp_want, 1u, __ATOMIC_RELEASE);
+        *ant = (u32)cf_ant;
     }
     if (cf_b >= 0 || cf_c >= 0) {
         u32 vb = (cf_b >= 0) ? (u32)cf_b : e_band;
@@ -4281,7 +4284,7 @@ static void dvr_flush_clip(int fd, u32 nframes, u32 movi_bytes, u64 start_us, in
     sys_lseek(fd, 0, SEEK_END);
 }
 
-/* ---- Hardware H.264 VENC DVR helpers (N3 /system/bin/e3t_venc_test -> 640x480@60fps MP4) ---- */
+/* ---- Hardware H.264 VENC DVR helpers (N3 /system/bin/e3t_venc_test -> 1920x1080@60fps MP4) ---- */
 #define DVR_HW_VENC_BIN  "/system/bin/e3t_venc_test"
 #define DVR_HW_FIFO_PATH ODJI_DIR "/dvr/hw_fifo.nv12"
 #define DVR_HW_H264_PATH ODJI_DIR "/dvr/hw_live.h264"
@@ -4357,7 +4360,7 @@ static int dvr_open_mp4_clip(char path_out[128])
     return -1;
 }
 
-/* Spawn /system/bin/e3t_venc_test -b feeding 640x480@60fps NV12 -> hardware H.264 8 Mbps.
+/* Spawn /system/bin/e3t_venc_test -b feeding 1920x1080@60fps NV12 -> hardware H.264 12 Mbps.
  * Returns FIFO write fd >= 0 and child pid in *out_pid, or -1 (caller falls back to MJPEG). */
 static int dvr_hw_start(s64 *out_pid)
 {
@@ -4374,8 +4377,8 @@ static int dvr_hw_start(s64 *out_pid)
 
     static const char cfg_json[] =
         "{\"venc\":{\"instance_active_num\":1,\"instances\":[{\"total_enc\":100000,"
-        "\"input_width\":640,\"input_height\":480,\"input_pix_fmt\":\"NV12\","
-        "\"frame_rate\":60,\"idr_interval\":60,\"bitrate\":8000000,\"codec_type\":\"h264\","
+        "\"input_width\":1920,\"input_height\":1080,\"input_pix_fmt\":\"NV12\","
+        "\"frame_rate\":60,\"idr_interval\":60,\"bitrate\":12000000,\"codec_type\":\"h264\","
         "\"enc_mode\":\"storage\",\"config_num\":1,\"hw_core_num\":1,\"sync\":0,"
         "\"fps_ctrl\":0,\"preload_num\":0,"
         "\"in_file\":\"" DVR_HW_FIFO_PATH "\",\"out_file\":\"" DVR_HW_H264_PATH "\"}]}}\n";
@@ -4424,7 +4427,7 @@ static int dvr_hw_start(s64 *out_pid)
     return ffd;
 }
 
-/* Non-blocking write of one 460,800 B NV12 frame into the hardware VENC FIFO (200 ms timeout) */
+/* Non-blocking write of one 3,110,400 B 1920x1080 NV12 frame into the hardware VENC FIFO */
 static int dvr_hw_write_frame(int ffd, const dvr_u8 *nv12, u32 len)
 {
     u32 off = 0u;
@@ -4478,9 +4481,9 @@ static u32 dvr_hw_stop_and_mux(int ffd, s64 pid, u32 nframes, u64 start_us, char
             int in_fd = (int)ifd, out_fd = ofd;
             dvr_mp4_io_t i_in  = { dvr_mp4_read_cb, NULL, NULL, &in_fd };
             dvr_mp4_io_t i_out = { NULL, dvr_mp4_write_cb, dvr_mp4_seek_cb, &out_fd };
-            muxed = dvr_mux_h264_to_mp4_vfr(&i_in, &i_out, 640u, 480u, fps,
+            muxed = dvr_mux_h264_to_mp4_vfr(&i_in, &i_out, DVR_HW_W, DVR_HW_H, fps,
                                             g_dvr_dt_ms, nframes,
-                                            g_dvr_jpg, DVR_JPEG_CAP, g_dvr_idx, DVR_MAX_FRAMES);
+                                            g_dvr_nal, (dvr_u32)sizeof(g_dvr_nal), g_dvr_idx, DVR_MAX_FRAMES);
             sys_close(ofd);
         }
         sys_close((int)ifd);
@@ -4557,7 +4560,7 @@ static void dvr_worker_main(void)
                 g_dvr_frames = 0u;
                 __atomic_store_n(&g_dvr_rd, __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
                 __atomic_store_n(&g_dvr_recording, 1, __ATOMIC_RELEASE);
-                out_str("[dvr] HW H.264 640x480@60fps recording started\n");
+                out_str("[dvr] HW H.264 1920x1080@60fps recording started\n");
             } else {
                 out_str("[dvr] HW VENC unavailable, falling back to MJPEG\n");
                 dfd = dvr_open_clip(clip_path);
@@ -4620,7 +4623,7 @@ static void dvr_worker_main(void)
         u32 slot = rd & (DVR_RING_SLOTS - 1u);
         dvr_job_meta_t m = g_dvr_meta[slot];
         if (hw_mode) {
-            dvr_argb_to_nv12_640x480(g_dvr_ring[slot], m.src_h, g_dvr_nv12);
+            dvr_argb_to_nv12_1080p(g_dvr_ring[slot], m.src_h, m.aspect_16_9, g_dvr_nv12);
             __atomic_store_n(&g_dvr_rd, rd + 1u, __ATOMIC_RELEASE);
             if (dvr_hw_write_frame(dfd, g_dvr_nv12, sizeof(g_dvr_nv12)) == 0) {
                 if (nframes < DVR_MAX_FRAMES) {
@@ -4776,7 +4779,7 @@ int c_main(int argc, char **argv)
     u32 cur_freq = 5806u;
     u32 cur_band = 4u;
     u32 cur_ch   = 5u;
-    u32 cur_ant  = 0u;  /* N3: AUTO best single chain; MRC/DUAL tore the picture (ANT2 alone 2 errors/40 s vs DUAL 45) */
+    u32 cur_ant  = 5u;  /* DUAL 2+3 default; the daemon falls back to AUTO if DUAL cannot run */
     u32 last_tuned_nf = 0u;
     s32 cur_dbm  = -105;
     u32 frames   = 0u;

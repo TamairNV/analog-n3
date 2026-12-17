@@ -38,9 +38,12 @@ static inline double prof_now(void) { struct timespec t; clock_gettime(CLOCK_THR
 typedef struct {
     float   px[PX_N];                /* composite on the line-locked pixel grid (same offset from the H edge on all lines) */
     float   bre, bim;                /* burst phasor (absolute carrier phase) */
+    float   porch_amp;               /* post-burst subcarrier amplitude */
+    float   nre, nim;                /* post-burst phasor, like bre / bim */
     float   cth, sth;                /* cos / sin of the carrier phase of pixel 0 */
     int64_t lam;                     /* line index, INT64_MIN = empty */
     int     ok;                      /* 0 = in a hole / not available */
+    int     dead;                    /* not ok because it was received, but holds no signal */
     int   nclk, nin;               /* FM clicks removed / input samples (noise telemetry) */
 } cvbs_aline_t;
 
@@ -65,6 +68,7 @@ struct cvbs {
     double  eh_t_s[EH_N];
     int     eh_n, eh_w;
     int64_t lam_meas;                /* lines < lam_meas already measured */
+    uint8_t lost[NAL];               /* indexed by absolute line modulo NAL: no H edge / mostly noise */
 
     /* field */
     int     have_grid;               /* grid + field origin valid (flywheel runs) */
@@ -85,11 +89,12 @@ struct cvbs {
     /* chroma */
     double  wsc;                     /* carrier, rad per input sample */
     float   ref_re, ref_im, ref_mag; /* smoothed burst phasor, smoothed |burst| */
+    float   porch_amp;               /* smoothed post-burst amplitude: colour-killer noise reference */
     int     color_on;
     uint32_t clk_n, clk_s;           /* clicks / samples in the current field */
     int     burst_rej;               /* bursts skipped in a row as outliers */
-    float   agree;                   /* EMA of each burst's agreement (cos) with the reference: colour killer */
     float   pal_pol;                 /* PAL V-switch polarity vs line number (EMA of +-1) */
+    float   agree, agree_n;          /* burst / post-burst phase agreement with the line comb_d before */
 
     cvbs_aline_t al[NAL];
     float   lnz[NAL]; int64_t lnz_lam[NAL];   /* per-line sync-tip noise (mean |diff|), by line index */

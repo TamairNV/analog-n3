@@ -913,11 +913,18 @@ int main(int argc, char **argv)
     {
         am_settings_t sa, sb;
         am_settings_defaults(&sa);
+        CHECK(sa.antenna == 5 && sa.ant_set == 0, "default antenna is DUAL MRC 2+3");
         sa.antenna = 5; /* DUAL MRC (ANT2+ANT3, 0x0c) */
         char cbuf[2048];
         am_settings_format(cbuf, sizeof cbuf, &sa);
         am_settings_parse(cbuf, &sb);
         CHECK(sb.antenna == 5, "DUAL MRC 2+3 antenna persists");
+        /* Legacy confs saved the old AUTO default (antenna=0, no ant_set): migrate to DUAL 2+3 */
+        am_settings_parse("antenna=0\n", &sb);
+        CHECK(sb.antenna == 5, "legacy AUTO default migrates to DUAL 2+3");
+        /* An explicit AUTO choice (ant_set=1) is kept */
+        am_settings_parse("antenna=0\nant_set=1\n", &sb);
+        CHECK(sb.antenna == 0 && sb.ant_set == 1, "explicit AUTO 2CH is kept");
         /* Legacy dual antenna=6/7/8 safely migrates to 5 (clean 0x0c ANT2+ANT3) */
         am_settings_parse("antenna=7\n", &sb);
         CHECK(sb.antenna == 5, "legacy dual antenna=7 migrates cleanly to 5");

@@ -45,9 +45,11 @@ Have a **Goggles 3** instead? Use upstream [AnalG3N](https://codeberg.org/yi5/An
 ## Features
 
 - **Live 60 FPS analog video** (NTSC and PAL) on the goggles' OLEDs, with about 6 ms display latency.
+- **Weak-signal colour**: colour holds down to about 8 dB signal-to-noise, while noise stays monochrome.
 - **Dual-antenna Fusion (`DUAL 2+3`)**: both antennas combined on the Sparrow2's 624 MHz
-  co-processor at 15.36 MSPS, for a cleaner picture than either antenna alone.
-- **Hardware H.264 DVR**: 640x480 at 60 FPS, 8 Mbps, encoded by the goggles' own video encoder
+  co-processor at 15.36 MSPS, for a cleaner picture than either antenna alone. DUAL is the
+  default antenna mode, falling back to the best single antenna if the radio cannot run it.
+- **Hardware H.264 DVR**: 1920x1080 at 60 FPS, 12 Mbps, encoded by the goggles' own video encoder
   (`/dev/venc`) into standard `.mp4` files with real-time timestamps. Recording does not drop
   live-view frames.
 - **Menu inside DJI's own interface**, drawn over the live video: band and channel picker, antenna
@@ -127,7 +129,7 @@ Run `adb kill-server` first so the browser can claim the USB connection. Try **R
 | Action | Control |
 |---|---|
 | **Open the menu** | Hold the 5D stick **UP** for about 1 s, or press **OK** while watching analog |
-| **Start analog** | **ANALOG FPV**, choose band/channel and antenna (**DUAL 2+3** recommended), then **START ANALOG FPV** |
+| **Start analog** | **ANALOG FPV**, choose band/channel (antenna defaults to **DUAL 2+3**), then **START ANALOG FPV** |
 | **Start / stop DVR** | **DVR REC** (the menu closes itself) |
 | **Back to DJI digital** | **EXIT TO DJI O4**, a short press of **BACK** on the analog picture, or reboot |
 | **Navigate** | `UP` / `DOWN` move, `OK` opens or toggles, `BACK` goes up a level; `LEFT` / `RIGHT` for sliders and the channel grid |

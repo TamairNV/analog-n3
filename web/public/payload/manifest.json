@@ -44,8 +44,8 @@
       "mode": "ram",
       "targetType": "vendor-stage",
       "permission": 493,
-      "size": 431392,
-      "sha256": "bc8fc91020b205606572de018b8f495f1a8f801682f0c66323d057283ba08ea0",
+      "size": 419952,
+      "sha256": "ca77bcca87fa5b154852519f26f5dec44c7d7675d23438b1ab7f8f91128f8cd2",
       "description": "ARM64 SDR, CVBS & Hardware H.264 MP4 DVR daemon (staged for /vendor)"
     },
     {
@@ -55,8 +55,8 @@
       "mode": "ram",
       "targetType": "vendor-stage",
       "permission": 420,
-      "size": 124776,
-      "sha256": "ff8caf2a82a94445dceae18b6ca21cd892da78a27750db7e349c2496731f91fd",
+      "size": 114464,
+      "sha256": "d1c186c0298b36574675241093a7c31939df790fa3c743d54646ca4450f5253f",
       "description": "In-goggles Cascade UI menu mod (auto-closes on DVR REC for 60 FPS live view)"
     },
     {

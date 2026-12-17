@@ -22,7 +22,10 @@ static void apply_cfg(cvbs_t *d, const cvbs_cfg_t *c)
 
 static void drop_lines(cvbs_t *d)
 {
-    for (int i = 0; i < NAL; i++) { d->al[i].lam = INT64_MIN; d->al[i].ok = 0; d->lnz_lam[i] = INT64_MIN; }
+    for (int i = 0; i < NAL; i++) {
+        d->al[i].lam = INT64_MIN; d->al[i].ok = 0; d->al[i].dead = 0;
+        d->lnz_lam[i] = INT64_MIN; d->lost[i] = 1;
+    }
 }
 
 void cvbs_reset(cvbs_t *d)
@@ -35,6 +38,8 @@ void cvbs_reset(cvbs_t *d)
     d->eh_n = d->eh_w = 0;
     d->need = 0;
     d->nz_n = 0;
+    d->porch_amp = d->agree = 0.0f;
+    d->agree_n = 1.0f;                 /* an interferer until shown otherwise: colour waits for both averages */
     cvbs_unwrap_update(d, 0);
     drop_lines(d);
     for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = d->held[y] = 0;
@@ -374,6 +379,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     run_slices(d, (int)(hi - lo + 1), meas_slice, &mj);    /* measure in parallel, feed the grid in order */
     for (int64_t lam = lo; lam <= hi; lam++) {
         const int i = (int)(lam - lo);
+        d->lost[lam & (NAL - 1)] = mj.st[i] != 1;
         if (mj.nz[i] >= 0.0f) {
             d->lnz[lam & (NAL - 1)] = mj.nz[i];
             d->lnz_lam[lam & (NAL - 1)] = lam;
