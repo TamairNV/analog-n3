@@ -24,6 +24,14 @@ Your N3 boots as stock DJI O4 digital. One menu inside the goggles switches it t
 
 ---
 
+> **Project status (December 2026):** N3 support is now being integrated into
+> [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) — core
+> [PR #228](https://github.com/tinkerglass-org/tinkerglass/pull/228) and analog mod
+> [PR #28](https://github.com/tinkerglass-org/tinkerglass-mod-analog/pull/28). That is the active
+> development path for the integrated N3 + G3 experience. This repository remains the N3 research,
+> hardware findings, tooling and standalone bench/fallback implementation; its installer and
+> website below still work for standalone N3 use.
+
 ## What it is
 
 N3 Analog turns the **DJI Goggles N3** (`e3t_zv300`, firmware `01.00.0900`) into an analog FPV
@@ -35,7 +43,8 @@ It began as an N3 port of [AnalG3N](https://codeberg.org/yi5/AnalG3N) (itself bu
 the N3 root and boot chain, dual-antenna Fusion on the radio's co-processor, hardware H.264
 recording, the menu-over-video fix and a browser installer were all built and verified for the N3 here.
 
-Have a **Goggles 3** instead? Use upstream [AnalG3N](https://codeberg.org/yi5/AnalG3N).
+Have a **Goggles 3**? The tinkerglass N3 branches above keep G3 support, or use upstream
+[AnalG3N](https://codeberg.org/yi5/AnalG3N).
 
 **See it flying, and get the install guide and prebuilt package, at
 [n3analog.tamairnv.co.uk](https://n3analog.tamairnv.co.uk).**
@@ -67,6 +76,7 @@ Have a **Goggles 3** instead? Use upstream [AnalG3N](https://codeberg.org/yi5/An
 | **Works** | Live analog video, `DUAL 2+3` Fusion, hardware `.mp4` DVR to the microSD card, the in-goggles menu over video, analog/digital switching and boot auto-start. |
 | **Rough edges** | Occasional small horizontal black ticks on some scenes; weak-signal range is still being tuned. An experimental DSP offload lives in `sdr/dsp/` (`set-dsp 1`, off by default). |
 | **Only on** | **Goggles N3 (`e3t_zv300`), firmware `01.00.0900` (build `29024`)**. Other firmware is untested, and `01.00.1000` and later close the root method. |
+| **Repo role** | Research, verified findings, bench tools and standalone fallback; integrated N3 + G3 development now lives in the tinkerglass PRs linked above. |
 
 This project is **not made, supported or endorsed by DJI**, and it is not official AnalG3N. Use it on
 goggles you own, at your own risk.
