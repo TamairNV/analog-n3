@@ -1,3 +1,18 @@
+> [!IMPORTANT]
+> **This project is deprecated. Please use [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) instead.**
+>
+> N3 Analog was the base of tinkerglass's Goggles N3 port. Goggles N3 support is now part of
+> [tinkerglass](https://github.com/tinkerglass-org/tinkerglass), and analog FPV is its
+> [analog mod](https://github.com/tinkerglass-org/tinkerglass-mod-analog). I now contribute there
+> instead, so this repo won't get new features or fixes.
+>
+> - **Install:** [tinkerglass.org](https://tinkerglass.org) (Goggles N3 firmware `01.00.0900` only).
+>   If N3 Analog is on your goggles, [remove it first](https://n3analog.tamairnv.co.uk).
+> - **Bugs and ideas:** open an issue on [tinkerglass](https://github.com/tinkerglass-org/tinkerglass/issues)
+>   or the [analog mod](https://github.com/tinkerglass-org/tinkerglass-mod-analog/issues).
+>
+> The code and findings stay here for reference. Everything below describes the project as it was.
+
 <div align="center">
 
 # N3 Analog
