@@ -1,4 +1,5 @@
 /* Host unit test for mod_sdr_view (header validation, 2x/3x blits, popup parser & renderer). */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -278,10 +279,16 @@ int main(int argc, char **argv)
         assert(found);
         printf("  menu API lookup covers N3 flat /vendor OK\n");
         /* In-memory export lookup must work for a library we did not dlopen ourselves */
-        void *want = dlsym(RTLD_DEFAULT, "strlen");
-        assert(want && sv_loaded_sym("libc.so", "strlen") == want);
-        assert(sv_loaded_sym("libc.so", "no_such_symbol_xyz") == NULL);
-        assert(sv_loaded_sym("no_such_lib_xyz.so", "strlen") == NULL);
+#ifdef __GLIBC__
+        const char *libc = "libc.so.6";
+#else
+        const char *libc = "libc.so";
+#endif
+        /* not strlen: an IFUNC on glibc, where dlsym returns the resolved variant */
+        void *want = dlsym(RTLD_DEFAULT, "getpid");
+        assert(want && sv_loaded_sym(libc, "getpid") == want);
+        assert(sv_loaded_sym(libc, "no_such_symbol_xyz") == NULL);
+        assert(sv_loaded_sym("no_such_lib_xyz.so", "getpid") == NULL);
         printf("  in-memory export lookup OK\n");
     }
 

@@ -1,4 +1,5 @@
 /* Verify Switch Aircraft Analog FPV row across menu reopens (static EW XStrings). */
+#define _GNU_SOURCE
 #include <assert.h>
 #define ODJI_SWITCH_AIRCRAFT_TEST
 #include "switch_aircraft.c"
