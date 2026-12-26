@@ -50,6 +50,23 @@ mods/host/*.py                                /data/local/tmp/odji/ (or /vendor/
   `tools/root/vendor_push.py` when running inside the `dji_services` SELinux
   domain. Never `/system` (dm-verity), never OTP/RPMB.
 
+> **UI launch domain:** these two write scopes are not interchangeable for a
+> full UI test. `sdr/odji_analog_start.sh`'s default (non `--no-ui`) mode
+> restarts `dji_glasses` over a plain `adb shell`, i.e. the `su:s0` SELinux
+> domain. On fw 01.00.0900 that breaks DCS/O4 networking (`dji_glasses` shows
+> "Connection failed" and the stock sidebar stops rendering), independently of
+> whether the mods themselves loaded — see
+> [`../findings/root-and-security/selinux-and-injection.md`](../findings/root-and-security/selinux-and-injection.md).
+> `dji_services` is the domain that preserves DCS/O4, but it cannot `execve` or
+> `LD_PRELOAD`/`dlopen` anything under `/data` (verified: `Permission denied` /
+> `CANNOT LINK EXECUTABLE`), so a `dji_services`-domain UI launch needs the mods
+> in `/vendor`, not `/data/local/tmp/odji/`. For a full UI test with DCS
+> intact: push the mods to `/vendor` with `tools/root/vendor_push.py` and
+> launch `dji_glasses` from a `dji_services` shell — see
+> [`host/odji-ui.sh`](host/odji-ui.sh) or `host/README-manager.md`'s "Option B:
+> manual ADB install" — rather than `sdr/odji_analog_start.sh`'s default UI
+> path. `--no-ui` (daemon only, no `dji_glasses` restart) is unaffected.
+
 > **Bionic API 28 constraint:** An `LD_PRELOAD`ed `.so` that references
 > `stdio`/`pthread`/`dirent` symbols can deadlock `dji_glasses` at startup
 > (`futex_wait`). Keep early byte-stream hooks 100% syscall-based.
